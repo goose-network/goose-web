@@ -180,9 +180,11 @@ function latencyKey(m: RouteMetric | undefined): number {
   return m.latencyNs ?? Number.POSITIVE_INFINITY;
 }
 
-/** The label the closed trigger shows for a value: its option's label, the
- *  placeholder for the empty choice, or the raw value when nothing offers it
- *  (a stored id the engine no longer knows, or a free-text route). */
+/** Resolve a value to its option's label, the placeholder for the empty
+ *  choice, or the raw value when nothing offers it (a stored id the engine no
+ *  longer knows, or a free-text route). chosenBadge builds on it to split the
+ *  warning suffix off; the closed trigger itself shows the RAW value, not this
+ *  label, so decoration never rides into the editable text. */
 export function displayLabel(
   value: string,
   groups: ReadonlyArray<OptionGroup>,
@@ -193,6 +195,70 @@ export function displayLabel(
     for (const o of g.options) if (o.value === value) return o.label;
   }
   return value;
+}
+
+/**
+ * chosenBadge splits the warning suffix off a chosen option's label so the
+ * closed trigger can show the RAW route as editable text and the warning as a
+ * pill beside it. Baking the suffix into the input text (the old displayLabel
+ * behaviour) leaked it into the query on a caret-edit: Tab into a closed
+ * "outbound:x — missing from engine, route dead", press End, type one char, and
+ * the whole badge became part of the filter — and, with allowCustom, a bogus
+ * committed route. The raw value never carries the suffix, so editing is clean.
+ *
+ * Returns the full suffix (text, for the pill's title), a compact pill word
+ * (short), and its tone — or null when the label carries no warning (a plain
+ * route, or direct's descriptive "the engine host's network" suffix).
+ */
+export function chosenBadge(
+  value: string,
+  groups: ReadonlyArray<OptionGroup>,
+): { text: string; short: string; tone: "fail" | "warn" } | null {
+  if (value === "") return null;
+  const label = displayLabel(value, groups, "");
+  const marker = `${value} — `;
+  if (!label.startsWith(marker)) return null;
+  const text = label.slice(marker.length);
+  if (/not an engine route/.test(text)) return { text, short: "not a route", tone: "fail" };
+  if (/dead/.test(text)) return { text, short: "dead", tone: "fail" };
+  if (/rotates/.test(text)) return { text, short: "rotates", tone: "warn" };
+  return null;
+}
+
+/**
+ * dismissCommit decides what a typed query becomes when the popup is dismissed
+ * by blur or click-away (NOT Esc, which is the explicit discard gesture).
+ *
+ * The bug this fixes: typing a route and then clicking Save is a click-away,
+ * which used to throw the query away without calling onChange — the draft kept
+ * the old value, the save POSTed an unchanged spec, and the engine never
+ * restarted the provider, yet the UI toasted "saved". Now a dismissal commits:
+ *
+ *   - "" (nothing typed) commits nothing — a mere click-away must not clear the
+ *     stored value; clearing stays an explicit choice (the clear row / Esc).
+ *   - a query that exactly names an option's value commits that value, even if
+ *     a metric filter currently hides the row (the intent is unambiguous).
+ *   - otherwise, when free text is allowed, the trimmed query commits verbatim
+ *     as a custom route (the same value the "Use …" row offers).
+ *   - otherwise (no exact match, custom not allowed) nothing commits: a partial
+ *     filter typed while browsing a long list must not become a bogus value.
+ *
+ * Pure so the decision is testable without a DOM; the component is the thin
+ * event shell that calls it.
+ */
+export function dismissCommit(
+  query: string,
+  groups: ReadonlyArray<OptionGroup>,
+  allowCustom: boolean,
+): string | null {
+  const q = query.trim();
+  if (q === "") return null;
+  for (const g of groups) {
+    for (const o of g.options) {
+      if (o.value === q) return q;
+    }
+  }
+  return allowCustom ? q : null;
 }
 
 /** Index of the first row a keystroke should land on — the first real choice,
@@ -207,8 +273,9 @@ export interface FilterSelectProps {
   value: string;
   onChange: (v: string) => void;
   groups: ReadonlyArray<OptionGroup>;
-  /** label for the empty choice (value "") — also the closed trigger's text
-   *  when nothing is chosen */
+  /** label for the empty choice (value "") — shown as the closed trigger's
+   *  native placeholder ATTRIBUTE when nothing is chosen (never its value, so
+   *  decoration text can't be edited into a committed route) */
   placeholder: string;
   /** latest probe verdict per choice value; absent = no metric UI */
   metrics?: ReadonlyMap<string, RouteMetric> | undefined;
@@ -246,6 +313,18 @@ export function FilterSelect({
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
+  // Mirrors of open/query read by the dismiss handlers. A single Save click
+  // fires BOTH the document pointerdown (click-away) and the input's blur;
+  // whichever runs first closes the box, and the ref guard (set synchronously,
+  // before React re-renders) makes the second a no-op so the typed value is
+  // committed exactly once. The click-away effect also reads the latest
+  // dismiss through a ref, so a groups/value change while the box is open
+  // never leaves it committing against a stale closure.
+  const openRef = useRef(open);
+  const queryRef = useRef(query);
+  openRef.current = open;
+  queryRef.current = query;
+
   // When metrics degrade to undefined (a failed/absent probe fetch, or a
   // connection switch to an engine without probe history) the chip row that
   // sets filter/sort unmounts, but their state persists. Ignore it in that
@@ -265,15 +344,18 @@ export function FilterSelect({
   // aria-activedescendant must not name an option id that is not in the DOM.
   const hasChoices = !(shown.length === 1 && shown[0]?.kind === "empty");
 
-  // Click-away closes the box. pointerdown (not click) so a drag that starts
-  // outside still dismisses it, and the option rows preventDefault on
-  // pointerdown to keep their own click from being swallowed by the blur.
+  // Click-away closes the box AND commits the typed query (see dismissCommit):
+  // clicking Save is a click-away, and discarding the query there is exactly
+  // the silent no-op this fixes. pointerdown (not click) so a drag that starts
+  // outside still dismisses it; inside the root the panel preventDefaults
+  // pointerdown so no click on its chrome blurs the input and commits a partial
+  // query. dismissRef carries the latest closure so a groups/value change while
+  // open never commits against stale props; the effect only re-subscribes on open.
   useEffect(() => {
     if (!open) return;
     const onDown = (e: PointerEvent) => {
       if (rootRef.current !== null && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
-        setQuery("");
+        dismissRef.current(true);
       }
     };
     document.addEventListener("pointerdown", onDown);
@@ -289,7 +371,7 @@ export function FilterSelect({
   }, [open, active, id]);
 
   // When the popup closes while the trigger keeps focus (commit, Esc), select
-  // the restored label so the next keystroke replaces it instead of appending.
+  // the restored value so the next keystroke replaces it instead of appending.
   // This must run post-render: those handlers batch setOpen(false) with the
   // refocus, so an onFocus select would still see open=true — or not fire at
   // all when the input was already focused. onFocus covers Tab/autofocus into a
@@ -302,12 +384,16 @@ export function FilterSelect({
 
   const openBox = () => {
     if (disabled) return;
+    openRef.current = true;
+    queryRef.current = "";
     setOpen(true);
     setQuery("");
     setActive(firstActive(visibleOptions(groups, "", metrics, effFilter, effSort, allowCustom, placeholder)));
   };
 
   const commit = (v: string) => {
+    openRef.current = false;
+    queryRef.current = "";
     onChange(v);
     setOpen(false);
     setQuery("");
@@ -317,7 +403,28 @@ export function FilterSelect({
     inputRef.current?.focus();
   };
 
+  // dismiss closes the popup from blur / click-away. With commitQuery it first
+  // commits the typed query per dismissCommit — the fix for "type a route,
+  // click Save" silently saving the OLD value. The openRef guard makes the
+  // pointerdown+blur pair of one Save click commit exactly once. Esc does NOT
+  // route here: it is the explicit discard gesture and closes without commit.
+  const dismiss = (commitQuery: boolean) => {
+    if (!openRef.current) return;
+    openRef.current = false;
+    if (commitQuery) {
+      const v = dismissCommit(queryRef.current, groups, allowCustom);
+      if (v !== null) onChange(v);
+    }
+    queryRef.current = "";
+    setOpen(false);
+    setQuery("");
+  };
+  const dismissRef = useRef(dismiss);
+  dismissRef.current = dismiss;
+
   const onQuery = (q: string) => {
+    queryRef.current = q;
+    openRef.current = true;
     setQuery(q);
     setOpen(true);
     setActive(firstActive(visibleOptions(groups, q, metrics, effFilter, effSort, allowCustom, placeholder)));
@@ -351,7 +458,7 @@ export function FilterSelect({
     }
   };
 
-  const chosen = displayLabel(value, groups, placeholder);
+  const badge = chosenBadge(value, groups);
   const chosenMetric = metrics?.get(value);
   const hasMetrics = metrics !== undefined;
   const listId = `${id}-listbox`;
@@ -361,24 +468,25 @@ export function FilterSelect({
       className={`filter-select${mono ? " mono" : ""}`}
       ref={rootRef}
       // Close when focus leaves the widget (Tab / Shift+Tab to another field),
-      // so the panel never stays open over the form and the trigger goes back
-      // to showing the stored value. Focus moving to a chip inside the root
-      // keeps it open; relatedTarget is null when focus goes to the body.
+      // committing the typed query so tabbing away after typing a route keeps
+      // it (the same dismissCommit rule as click-away). Focus moving to a chip
+      // inside the root keeps it open; relatedTarget is null when focus goes to
+      // the body.
       onBlur={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-          setOpen(false);
-          setQuery("");
+          dismiss(true);
         }
       }}
       // Esc closes the popup from anywhere inside it (the input or a filter
-      // chip) and stops the event reaching FormCard's document Esc-to-cancel
-      // guard — dismissing a dropdown must not arm or discard the whole form.
+      // chip) WITHOUT committing — it is the explicit "discard what I typed"
+      // gesture, distinct from blur/click-away which commit. Stops the event
+      // reaching FormCard's document Esc-to-cancel guard — dismissing a
+      // dropdown must not arm or discard the whole form.
       onKeyDown={(e) => {
         if (e.key === "Escape" && open) {
           e.preventDefault();
           e.stopPropagation();
-          setOpen(false);
-          setQuery("");
+          dismiss(false);
           inputRef.current?.focus();
         }
       }}
@@ -389,7 +497,14 @@ export function FilterSelect({
         type="text"
         role="combobox"
         className={mono ? "mono" : undefined}
-        value={open ? query : chosen}
+        // Closed: the raw stored value (a warning suffix rides in a pill, not
+        // the text — chosenBadge). An empty choice shows "" and leans on the
+        // native placeholder attribute for its hint: putting the placeholder
+        // STRING in the value would make decoration text editable, and the
+        // commit-on-dismiss path would save a fragment of it (e.g. "(direct")
+        // as a route. The placeholder attribute renders the same hint without
+        // ever entering the query/commit path.
+        value={open ? query : value}
         placeholder={open ? "Type to filter…" : placeholder}
         disabled={disabled}
         autoComplete="off"
@@ -407,24 +522,35 @@ export function FilterSelect({
         onClick={() => {
           if (!open) openBox();
         }}
-        // The closed trigger shows the stored label (or the placeholder text
-        // when nothing is chosen) as editable text. Select it on focus so the
-        // first keystroke REPLACES it rather than appending — otherwise typing
-        // "relay" into a focused-but-closed "fast" filters on "fastrelay". This
-        // covers programmatic autofocus, refocus after commit/Esc, and Tab.
+        // The closed trigger shows the RAW stored value as editable text (the
+        // option label's warning suffix rides in a pill beside it, not in the
+        // text — see chosenBadge). Select it on focus so the first keystroke
+        // REPLACES it rather than appending — otherwise typing "relay" into a
+        // focused-but-closed "fast" filters on "fastrelay". This covers
+        // programmatic autofocus, refocus after commit/Esc, and Tab.
         onFocus={() => {
           if (!open) inputRef.current?.select();
         }}
         onChange={(e) => onQuery(e.target.value)}
         onKeyDown={onKeyDown}
       />
+      {!open && badge !== null && (
+        <span className={`pill ${badge.tone} fs-chosen-pill`} title={badge.text}>
+          {badge.short}
+        </span>
+      )}
       {!open && value !== "" && hasMetrics && (
         <span className={`pill ${metricTone(chosenMetric)} fs-chosen-pill`}>
           {metricLabel(chosenMetric)}
         </span>
       )}
       {open && (
-        <div className="fs-panel">
+        // Clicks on the panel's own chrome (group headers, gaps, padding, the
+        // "No matches." row) must not blur the input: a blur dismisses AND
+        // commits the typed query, so clicking a header mid-filter would commit
+        // a partial query as a custom route. The option buttons and chips
+        // preventDefault individually; the panel covers everything between them.
+        <div className="fs-panel" onPointerDown={(e) => e.preventDefault()}>
           {hasMetrics && (
             <div className="chip-grid fs-filters">
               {METRIC_FILTERS.map((f) => (

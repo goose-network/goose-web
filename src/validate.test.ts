@@ -51,12 +51,16 @@ describe("upstreamRoute", () => {
     expect(upstreamRoute("   ", MSG)).toBeNull();
   });
 
-  it("accepts every route form", () => {
+  it("accepts every route form the engine's dialUpstream resolves", () => {
     expect(upstreamRoute("direct", MSG)).toBeNull();
     expect(upstreamRoute("outbound:my-proxy", MSG)).toBeNull();
     expect(upstreamRoute("pool:relays", MSG)).toBeNull();
+    expect(upstreamRoute("chain:hop", MSG)).toBeNull();
     // Bare ids resolve as a pool first, else an outbound.
     expect(upstreamRoute("relays", MSG)).toBeNull();
+    // A provider-fed outbound id carries its own host:port tail; the kind
+    // prefix is what the engine splits on, so the inner colon is legal.
+    expect(upstreamRoute("outbound:relay_x-1.2.3.4:443", MSG)).toBeNull();
   });
 
   it("rejects whitespace and a prefix with no id", () => {
@@ -64,6 +68,21 @@ describe("upstreamRoute", () => {
     expect(upstreamRoute("my pool", MSG)).toBe(MSG);
     expect(upstreamRoute("outbound:", MSG)).toBe(MSG);
     expect(upstreamRoute("pool:", MSG)).toBe(MSG);
+    expect(upstreamRoute("chain:", MSG)).toBe(MSG);
+  });
+
+  it("rejects any other colon prefix — the engine errors 'unknown prefix' on it", () => {
+    // A raw socks5:// addr belongs in a plugin's own config map, never this
+    // spec-level field; saving one used to pass validation and fail every
+    // fetch at dial time. splitRoute takes everything before the FIRST ':'.
+    expect(upstreamRoute("socks5://127.0.0.1:7890", MSG)).toBe(MSG);
+    expect(upstreamRoute("http://proxy:8080", MSG)).toBe(MSG);
+    expect(upstreamRoute("a:b", MSG)).toBe(MSG);
+    expect(upstreamRoute("[::1]:1080", MSG)).toBe(MSG);
+    // Leading colon = empty kind: splitRoute yields kind "" → "unknown prefix".
+    // Pins includes(":") over indexOf(":") > 0, which would accept ":foo".
+    expect(upstreamRoute(":foo", MSG)).toBe(MSG);
+    expect(upstreamRoute(":", MSG)).toBe(MSG);
   });
 });
 

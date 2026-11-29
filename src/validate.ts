@@ -34,9 +34,13 @@ export function httpUrl(value: string | undefined, message: string): string | nu
 
 /**
  * upstream_proxy route on a provider spec: empty (fetch direct, the default),
- * "direct", "outbound:<id>", "pool:<id>", or a bare pool/outbound
- * id. Whitespace anywhere, or a prefix with no id after it, are the typos
- * worth catching in the form; the engine resolves the rest.
+ * "direct", "outbound:<id>", "pool:<id>", "chain:<id>", or a bare pool/outbound
+ * id — exactly the forms the engine's dialUpstream resolves. Whitespace, a
+ * prefix with no id, or any OTHER colon prefix (a socks5:// URL, "a:b") are
+ * rejected here: the engine's splitRoute takes everything before the first ':'
+ * as the kind and errors "unknown prefix" on anything else, so such a value
+ * would save cleanly and then fail every fetch at dial time. The raw socks5://
+ * addr knob lives in some plugins' own config maps, never this spec field.
  */
 export function upstreamRoute(
   value: string | undefined,
@@ -45,9 +49,10 @@ export function upstreamRoute(
   if (value === undefined || value.trim() === "") return null;
   const v = value.trim();
   if (/\s/.test(v)) return message;
-  for (const prefix of ["outbound:", "pool:"]) {
-    if (v.startsWith(prefix) && v.length === prefix.length) return message;
+  for (const prefix of ["outbound:", "pool:", "chain:"]) {
+    if (v.startsWith(prefix)) return v.length === prefix.length ? message : null;
   }
+  if (v.includes(":")) return message;
   return null;
 }
 

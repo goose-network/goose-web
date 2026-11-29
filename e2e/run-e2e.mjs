@@ -297,6 +297,58 @@ await test("create + delete a subscription provider through the UI", async () =>
   );
 });
 
+await test("provider upstream: typed custom route commits on Save click; socks5:// is rejected", async () => {
+  // The reported no-op: typing an upstream route and clicking Save is a
+  // click-away + blur, which used to DISCARD the query — the form POSTed the
+  // old value and the engine never restarted the provider. This drives the
+  // real ProvidersPage → engine save path (the isolated FilterSelect wiring
+  // test cannot see the page's validation/save flow) and asserts the engine
+  // actually stored the typed route. It also pins the validator tightening: a
+  // raw socks5:// URL is not an engine route and must be blocked at the field.
+  await page.goto(`${BASE}/providers`, { waitUntil: "networkidle" });
+  const id = `e2e-up-${Date.now()}`;
+  await page.click("button:has-text('New provider')");
+  await page.locator("#prov-id").fill(id);
+  // Same well-formed, never-self-looping URL the CRUD test uses (see above).
+  await page.locator("#prov-url").fill(`${BASE}/e2e-subscription-probe`);
+  await page.click("button:has-text('Save')");
+  await page.waitForSelector(`tr:has-text('${id}')`, { timeout: 5_000 });
+
+  const storedUp = async () =>
+    (await api("providers")).find((p) => p.id === id)?.upstream_proxy ?? "";
+  const waitUp = async (want) => {
+    for (let i = 0; i < 100; i++) {
+      if ((await storedUp()) === want) return;
+      await page.waitForTimeout(50);
+    }
+    throw new Error(`upstream never became ${want} (got ${await storedUp()})`);
+  };
+
+  // Edit, type a custom route, click Save directly — no Enter, no option click.
+  await page.locator(`tr:has-text('${id}') button:has-text('Edit')`).click();
+  const up = page.locator("#prov-upstream[role=combobox]");
+  await up.waitFor({ timeout: 5_000 });
+  await up.click();
+  await page.locator("#prov-upstream-listbox").waitFor({ timeout: 5_000 });
+  // chain: refs are valid but not enumerated by the picker → a custom route.
+  await up.fill("chain:chain-default");
+  await page.locator("form button:has-text('Save')").click();
+  await waitUp("chain:chain-default");
+
+  // A raw socks5:// URL is validator-rejected: a field error, no stored change.
+  await page.locator(`tr:has-text('${id}') button:has-text('Edit')`).click();
+  await up.waitFor({ timeout: 5_000 });
+  await up.click();
+  await page.locator("#prov-upstream-listbox").waitFor({ timeout: 5_000 });
+  await up.fill("socks5://127.0.0.1:7890");
+  await page.locator("form button:has-text('Save')").click();
+  await page.locator("#prov-upstream-error").waitFor({ timeout: 5_000 });
+  assert.equal(await storedUp(), "chain:chain-default", "socks5:// save was not blocked");
+  await page.click("button:has-text('Cancel')");
+
+  await confirmDelete(`tr:has-text('${id}')`);
+});
+
 await test("provider form shows per-plugin examples while configuring", async () => {
   await page.goto(`${BASE}/providers`, { waitUntil: "networkidle" });
   await page.click("button:has-text('New provider')");
@@ -756,8 +808,15 @@ await test("chain layers are picked from the engine's pools and outbounds", asyn
   // useResource.save returns before it ever calls the API.
   assert.equal(
     await layer.inputValue(),
-    "(choose a pool or outbound)",
+    "",
     "premise: the row 'Add layer' pushed should still be unchosen",
+  );
+  // The unchosen hint rides in the native placeholder attribute, NOT the value:
+  // decoration text in the value would be editable and could commit as a route.
+  assert.equal(
+    await layer.getAttribute("placeholder"),
+    "(choose a pool or outbound)",
+    "the unchosen row shows its hint via the placeholder attribute",
   );
   // Scoped by the ID field, not the layers editor: the editor's only row (and
   // with it #chain-layers) is what the empty-list branch below removes, while

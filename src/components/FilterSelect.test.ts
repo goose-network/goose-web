@@ -7,6 +7,8 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  chosenBadge,
+  dismissCommit,
   displayLabel,
   matchesMetric,
   metricLabel,
@@ -255,5 +257,116 @@ describe("displayLabel", () => {
   it("shows the raw value when nothing offers it (a ghost or custom route)", () => {
     expect(displayLabel("gone-9", GROUPS, "(choose)")).toBe("gone-9");
     expect(displayLabel("ghost-x", GROUPS, "(choose)")).toBe("ghost-x");
+  });
+});
+
+// chosenBadge splits the warning suffix off the chosen label so the closed
+// trigger shows the RAW route as editable text and the warning as a pill — a
+// caret-edit of the trigger must never drag the badge words into the query.
+describe("chosenBadge", () => {
+  const BADGED: OptionGroup[] = [
+    {
+      label: "Special",
+      options: [{ value: "direct", label: "direct — the engine host's network" }],
+    },
+    {
+      label: "Outbounds",
+      options: [
+        { value: "outbound:static-a", label: "outbound:static-a" },
+        {
+          value: "outbound:openrung-relay_x",
+          label: "outbound:openrung-relay_x — provider-fed, id rotates",
+        },
+      ],
+    },
+    {
+      label: "Current",
+      options: [
+        { value: "outbound:gone", label: "outbound:gone — missing from engine, route dead" },
+        {
+          value: "socks5://127.0.0.1:7890",
+          label: "socks5://127.0.0.1:7890 — not an engine route (want outbound:, pool:, chain:, or direct)",
+        },
+      ],
+    },
+  ];
+
+  it("splits the dead-badge suffix off the label, tone fail", () => {
+    expect(chosenBadge("outbound:gone", BADGED)).toEqual({
+      text: "missing from engine, route dead",
+      short: "dead",
+      tone: "fail",
+    });
+  });
+
+  it("splits the invalid-form suffix, tone fail, compact 'not a route'", () => {
+    const b = chosenBadge("socks5://127.0.0.1:7890", BADGED);
+    expect(b?.tone).toBe("fail");
+    expect(b?.short).toBe("not a route");
+    expect(b?.text).toContain("not an engine route");
+  });
+
+  it("splits the rotates suffix, tone warn", () => {
+    expect(chosenBadge("outbound:openrung-relay_x", BADGED)).toEqual({
+      text: "provider-fed, id rotates",
+      short: "rotates",
+      tone: "warn",
+    });
+  });
+
+  it("returns null for a plain route, direct's descriptive suffix, empty, and a ghost", () => {
+    expect(chosenBadge("outbound:static-a", BADGED)).toBeNull();
+    // direct's suffix is descriptive, not a warning — no pill.
+    expect(chosenBadge("direct", BADGED)).toBeNull();
+    expect(chosenBadge("", BADGED)).toBeNull();
+    expect(chosenBadge("not-offered", BADGED)).toBeNull();
+  });
+});
+
+// dismissCommit is the fix for the silent no-op: typing a route and clicking
+// Save (a click-away / blur) used to discard the query, so the form saved the
+// OLD value and the engine never restarted the provider. A dismissal must
+// commit the typed value; Esc (handled separately) stays the discard gesture.
+describe("dismissCommit", () => {
+  it("commits nothing for an empty or whitespace-only query (a mere click-away must not clear the value)", () => {
+    expect(dismissCommit("", GROUPS, true)).toBeNull();
+    expect(dismissCommit("   ", GROUPS, true)).toBeNull();
+    expect(dismissCommit("", GROUPS, false)).toBeNull();
+  });
+
+  it("commits a query that exactly names an option value", () => {
+    expect(dismissCommit("relay-a", GROUPS, false)).toBe("relay-a");
+    expect(dismissCommit("fast", GROUPS, false)).toBe("fast");
+  });
+
+  it("trims surrounding whitespace before matching", () => {
+    expect(dismissCommit("  relay-b  ", GROUPS, false)).toBe("relay-b");
+  });
+
+  it("commits an exact option match even when custom text is disallowed", () => {
+    // The chain-layer picker (allowCustom=false) still commits a fully-typed id.
+    expect(dismissCommit("relay-a", GROUPS, false)).toBe("relay-a");
+  });
+
+  it("commits typed free text verbatim when allowCustom (a custom upstream route)", () => {
+    // A route the engine resolves but the picker doesn't enumerate (chains), or
+    // a valid-form ref to an object not in the loaded lists — both commit as-is.
+    expect(dismissCommit("chain:hop", GROUPS, true)).toBe("chain:hop");
+    expect(dismissCommit("outbound:my-exit", GROUPS, true)).toBe("outbound:my-exit");
+    expect(dismissCommit("pool:default", GROUPS, true)).toBe("pool:default");
+  });
+
+  it("does NOT commit a partial filter when custom text is disallowed (browsing a long list must not set a bogus value)", () => {
+    expect(dismissCommit("rel", GROUPS, false)).toBeNull();
+    expect(dismissCommit("zzz-nothing", GROUPS, false)).toBeNull();
+  });
+
+  it("prefers the exact option match over the raw query when both coincide", () => {
+    // Same string either way, but the option branch must win (no double handling).
+    expect(dismissCommit("fast", GROUPS, true)).toBe("fast");
+  });
+
+  it("matches across every group, not just the first", () => {
+    expect(dismissCommit("relay-b", GROUPS, false)).toBe("relay-b");
   });
 });

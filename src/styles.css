@@ -1182,6 +1182,12 @@ button.chip {
 
 .fs-chosen-pill {
   flex-shrink: 0;
+  /* A badge pill ("not a route", "dead") can sit beside the metric pill; cap
+     it so a long warning never squeezes the trigger input to nothing. The full
+     reason rides in the pill's title. */
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .arr-editor .item-row .filter-select {

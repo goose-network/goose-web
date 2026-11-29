@@ -19,7 +19,7 @@ import { StringList, type OptionGroup } from "../components/StringList";
 import { FilterSelect, routeMetrics, type RouteMetric } from "../components/FilterSelect";
 import { listProbeResults, type HTTPProbe } from "../runApi";
 import { ProvidersStatusCard } from "./ProvidersStatusCard";
-import type { ProviderSpec } from "@goose-network/goose-sdk";
+import type { OutboundSpec, Pool, ProviderSpec } from "@goose-network/goose-sdk";
 
 // Plugins offered in the dropdown. The engine is plugin-agnostic and can
 // surface others (auto-seeded zero-config providers, external plugins); the
@@ -28,7 +28,7 @@ import type { ProviderSpec } from "@goose-network/goose-sdk";
 const PLUGINS = ["subscription", "psiphon", "geph", "tor", "openrung", "mihomo", "singbox"] as const;
 
 export function ProvidersPage() {
-  const { goose } = useSdk();
+  const { goose, engineKey } = useSdk();
   const [filter, setFilter] = useState("");
 
   const r = useResource<ProviderSpec>({
@@ -60,7 +60,7 @@ export function ProvidersPage() {
             : null,
         upstream: upstreamRoute(
           d.upstream_proxy,
-          "Route is empty, “direct”, “outbound:<id>”, “pool:<id>”, or a bare pool/outbound id",
+          "Route is empty, “direct”, “outbound:<id>”, “pool:<id>”, “chain:<id>”, or a bare pool/outbound id",
         ),
       }),
   });
@@ -92,19 +92,23 @@ export function ProvidersPage() {
         listProbeResults(goose, { n: 500 })
           .then((rows) => ({ rows, ok: true }))
           .catch(() => ({ rows: [] as HTTPProbe[], ok: false })),
-      ]),
-    [goose],
+      ]).then(([pools, outbounds, probe]) => ({ pools, outbounds, probe, engineKey })),
+    [goose, engineKey],
   );
+  // The lists are only trustworthy for the CURRENT engine — catalogReady
+  // (below) is the rule, applied to this fetch's stamped engineKey and error.
+  const catalogIsReady = catalogReady(catalog.data, engineKey, catalog.error);
   const upstreamGroups = useMemo(
     () =>
       upstreamOptions(
-        (catalog.data?.[0] ?? []).map((p) => p.id),
-        (catalog.data?.[1] ?? []).map((o) => o.id),
+        (catalog.data?.pools ?? []).map((p) => p.id),
+        (catalog.data?.outbounds ?? []).map((o) => o.id),
         r.draft?.upstream_proxy ?? "",
+        { ready: catalogIsReady, providerPrefixes: providerPrefixes(r.items) },
       ),
-    [catalog.data, r.draft],
+    [catalog.data, catalogIsReady, r.draft, r.items],
   );
-  const probeResult = catalog.data?.[2];
+  const probeResult = catalog.data?.probe;
   // Metrics only when the probe fetch succeeded and verdicted at least one
   // route; otherwise the picker stays a plain keyword filter (allowCustom still
   // lets any route be typed). An empty map would pill everything "unprobed".
@@ -236,6 +240,78 @@ function urlOf(p: ProviderSpec): string {
 }
 
 /**
+ * providerPrefixes names the id prefixes whose outbounds a provider owns and
+ * republishes on every poll. The fleet-naming key differs by plugin family, so
+ * reading the wrong one mis-flags the fleet:
+ *   - subscription/mihomo/singbox/openrung name ids from config `prefix`,
+ *     defaulting to "sub" for subscription (the engine's defaultPrefix) and the
+ *     plugin name for the rest (openrung → "openrung-relay_…", mihomo →
+ *     "mihomo-…", singbox → "singbox-…").
+ *   - geph/tor/psiphon name ids from config `outbound_id` (default the plugin
+ *     name: geph → "geph-…", tor → "tor-…", psiphon → "psiphon-…") and IGNORE
+ *     `prefix` — so a prefix typed on those must not switch the detected fleet.
+ * These ids rotate as the remote fleet changes, so pinning one as an upstream
+ * route dangles — the picker flags them.
+ */
+const OUTBOUND_ID_PLUGINS = new Set(["geph", "tor", "psiphon"]);
+const PREFIX_DEFAULTS: Record<string, string> = { subscription: "sub" };
+export function providerPrefixes(providers: ReadonlyArray<ProviderSpec>): string[] {
+  const out = new Set<string>();
+  for (const p of providers) {
+    const plugin = (p.provider ?? "").trim();
+    if (plugin === "") continue;
+    const key = OUTBOUND_ID_PLUGINS.has(plugin) ? "outbound_id" : "prefix";
+    const raw = p.config?.[key];
+    const custom = typeof raw === "string" ? raw.trim() : "";
+    const prefix = custom !== "" ? custom : (PREFIX_DEFAULTS[plugin] ?? plugin);
+    if (prefix !== "") out.add(prefix);
+  }
+  return [...out];
+}
+
+/** Whether an outbound id belongs to a churn-prone provider fleet: it starts
+ *  with one of the provider prefixes followed by the id separator the plugins
+ *  use ("-" or "_"). Matched on the separator so "tor" never flags a static
+ *  outbound merely named "toronto". */
+export function isProviderFed(id: string, prefixes: ReadonlyArray<string>): boolean {
+  return prefixes.some((p) => id.startsWith(`${p}-`) || id.startsWith(`${p}_`));
+}
+
+/** Extra context for upstreamOptions: whether the engine lists have loaded
+ *  (so a stored ref absent from them is genuinely dead, not just not-yet-known)
+ *  and which id prefixes name churn-prone provider fleets. */
+export interface UpstreamContext {
+  ready: boolean;
+  providerPrefixes: ReadonlyArray<string>;
+}
+
+/** The shape of the ProvidersPage catalog fetch: the engine's pools/outbounds
+ *  and probe history, stamped with the engineKey the fetch ran against. */
+export interface RouteCatalog {
+  pools: Pool[];
+  outbounds: OutboundSpec[];
+  probe: { rows: HTTPProbe[]; ok: boolean };
+  engineKey: string;
+}
+
+/**
+ * catalogReady is the rule behind UpstreamContext.ready: the catalog lists may
+ * only judge routes dead when they landed for the CURRENT engine with no
+ * error. useAsync keeps the previous render's data while a new engine's fetch
+ * is in flight (and after it fails), so without the engineKey stamp a route
+ * live on engine B would be badged dead against engine A's stale lists; and a
+ * failed refresh must demote its stale lists the same way, not keep marking
+ * them ready. Exported so the rule is testable without rendering the page.
+ */
+export function catalogReady(
+  data: RouteCatalog | undefined,
+  engineKey: string,
+  error: string | null,
+): boolean {
+  return data !== undefined && data.engineKey === engineKey && error === null;
+}
+
+/**
  * upstreamOptions builds the upstream-route picker's choices: the special
  * route the engine knows by name, then every pool and outbound as an explicit
  * prefixed reference, then the stored value if it names none of them.
@@ -246,11 +322,22 @@ function urlOf(p: ProviderSpec): string {
  * the picker's placeholder, not a group entry. A stored value the engine no
  * longer knows keeps an option so editing the provider never blanks its route;
  * `allowCustom` on the picker still lets the reader type any other route.
+ *
+ * Churn awareness (ctx): pools and chains are stable references, single
+ * outbounds are not — a provider-fed outbound id rotates away on the next poll,
+ * so those options are labelled "rotates" and sink below the static ones. A
+ * stored route the engine cannot resolve is badged so the reader sees WHY a
+ * fetch keeps failing instead of re-selecting the same dead pin: "missing from
+ * engine, route dead" for a valid form naming a absent object, "not an engine
+ * route" for a form the engine rejects outright (e.g. a socks5:// URL, which
+ * belongs in a plugin's own config, not this spec-level field). chain: refs are
+ * left unjudged (chains aren't enumerated here).
  */
 export function upstreamOptions(
   poolIds: ReadonlyArray<string | undefined>,
   outboundIds: ReadonlyArray<string | undefined>,
   current: string,
+  ctx: UpstreamContext = { ready: true, providerPrefixes: [] },
 ): OptionGroup[] {
   const ids = (list: ReadonlyArray<string | undefined>) =>
     [...new Set(list.filter((id): id is string => id !== undefined && id !== ""))].sort();
@@ -268,18 +355,61 @@ export function upstreamOptions(
     groups.push({ label: "Pools", options: pools.map((id) => ({ value: `pool:${id}`, label: `pool:${id}` })) });
   }
   if (outbounds.length > 0) {
-    groups.push({
-      label: "Outbounds",
-      options: outbounds.map((id) => ({ value: `outbound:${id}`, label: `outbound:${id}` })),
-    });
+    // Static outbounds first, provider-fed (churn-prone) ones after, each group
+    // alphabetical — a stable pin is the safer upstream, so it leads the list.
+    const stable: string[] = [];
+    const rotating: string[] = [];
+    for (const id of outbounds) {
+      (isProviderFed(id, ctx.providerPrefixes) ? rotating : stable).push(id);
+    }
+    const options = [
+      ...stable.map((id) => ({ value: `outbound:${id}`, label: `outbound:${id}` })),
+      ...rotating.map((id) => ({
+        value: `outbound:${id}`,
+        label: `outbound:${id} — provider-fed, id rotates`,
+      })),
+    ];
+    groups.push({ label: "Outbounds", options });
   }
   const known = new Set<string>([
     "direct",
     ...pools.map((id) => `pool:${id}`),
     ...outbounds.map((id) => `outbound:${id}`),
+    // A bare id resolves pool-first then outbound (engine dialUpstream case "")
+    // — but ONLY a colon-LESS one: splitRoute takes everything before the first
+    // ':' as the kind, so a bare "sub-vmess-1.2.3.4:443" (the universal fleet
+    // format embeds host:port) hits "unknown prefix" even when that outbound is
+    // live. Adding colon-bearing ids here would mask an unresolvable route as
+    // healthy; they fall through to the invalid-form badge instead.
+    ...pools.filter((id) => !id.includes(":")),
+    ...outbounds.filter((id) => !id.includes(":")),
   ]);
   if (current !== "" && !known.has(current)) {
-    groups.push({ label: "Current", options: [{ value: current, label: current }] });
+    // The engine resolves only outbound:/pool:/chain:/bare/direct (splitRoute
+    // takes everything before the first ':' as the kind). Two dead shapes get
+    // distinct badges: any OTHER colon prefix (socks5://…, http://…, "a:b", a
+    // bare host:port fleet id) is a form the engine rejects outright — the raw
+    // socks5:// addr belongs in a plugin's own config, never this spec-level
+    // field — so it is badged "not an engine route". That judgement is purely
+    // syntactic: it needs no engine lists, so it stands even while the catalog
+    // is loading, stale across an engine switch, or failed. A VALID form naming
+    // an absent object (outbound:/pool:/bare) is "missing from engine" — that
+    // one does need the loaded lists (ctx.ready), else a route live on another
+    // engine would be falsely declared dead. chain: refs are left unjudged
+    // (chains aren't enumerated here).
+    const chainRef = current.startsWith("chain:");
+    const invalidForm =
+      current.includes(":") &&
+      !current.startsWith("outbound:") &&
+      !current.startsWith("pool:") &&
+      !chainRef;
+    const dead = invalidForm || (ctx.ready && !chainRef);
+    const label = !dead
+      ? current
+      : invalidForm
+        ? `${current} — not an engine route (want outbound:, pool:, chain:, or direct)`
+        : `${current} — missing from engine, route dead`;
+    groups.push({ label: "Current", options: [{ value: current, label }] });
   }
   return groups;
 }
@@ -376,7 +506,7 @@ function ProviderForm({
           onChange={(upstream_proxy) =>
             set({ upstream_proxy: upstream_proxy.trim() })
           }
-          hint="Routes this provider's own proxy-list fetches (a subscription URL, server list or directory) through an engine route instead of the engine host's network — for lists the host cannot reach directly. The outbounds' own tunnel and relay dials never ride it. Pick a route below, or type one: outbound:<id>, pool:<id>, or a bare pool/outbound id. Blank = direct."
+          hint="Routes this provider's own proxy-list fetches (a subscription URL, server list, broker roster or directory) through an engine route instead of the engine host's network — for lists the host cannot reach directly. The outbounds' own tunnel and relay dials never ride it. Prefer a stable route: pool:<id>, chain:<id>, or a dedicated engine outbound — to ride a local proxy, add a socks5/http outbound (e.g. address 127.0.0.1:7890) and reference it as outbound:<id>. A raw socks5:// URL is NOT valid here (the engine resolves only outbound:/pool:/chain:/bare ids). A single outbound:<id> works, but provider-fed ids (openrung-relay_…, tor-…, geph-…) rotate on every poll and dangle — those are marked “rotates” below, and a stored route the engine cannot resolve is badged “missing from engine” or “not an engine route”. Blank = direct."
         />
       </div>
       <PluginHelp plugin={plugin} />
@@ -437,6 +567,7 @@ const EXAMPLES: Record<string, PluginHelpInfo> = {
     paragraphs: [
       "Runs with zero configuration: leave every field empty and the provider connects to the Geph network through its embedded broker fronts and advertises the live exit roster — one outbound per exit node — so the Outbounds page shows the real exits and each can be pooled, pinned, or filtered. No subscription URL is involved.",
       "Only set fields to customize: outbound_id (default “geph”) names the general outbound and prefixes the per-exit IDs; username/password or credentials select a custom Geph exit; config_path points at a geph5 config; cache relocates the broker/exit cache. The general “geph” outbound rides a live circuit, while the per-exit list represents the discovered exits.",
+      "Upstream proxy routes geph's broker/roster fetches (the control plane that discovers exits) through an engine route when the host cannot reach broker.geph.io directly — the exits' own tunnel dials never ride it. Prefer a stable reference: pool:<id>, chain:<id>, or a dedicated engine outbound. To ride a local proxy (e.g. 127.0.0.1:7890), add a socks5 or http outbound with that address and reference it as outbound:<id> — a raw socks5:// URL is NOT accepted in this field (the engine resolves only outbound:/pool:/chain:/bare ids; the raw-addr knob lives in some plugins' own config, not here). Do NOT pin a single provider-fed outbound such as outbound:openrung-relay_…: those ids rotate on every poll, so the pin dangles within minutes and the roster fetch fails with “upstream_proxy outbound …: not configured”. A stored route the engine cannot resolve is badged “missing from engine” (or “not an engine route” for an invalid form) in the picker.",
     ],
     example: {
       label: "Example: out-of-the-box (empty config)",
