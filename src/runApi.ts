@@ -205,12 +205,14 @@ export interface HTTPProbeConfig {
   max_body_bytes?: number;
 }
 
-/** `engine.probes` with the HTTP section the pinned schema lacks. Additive and
- *  optional, so an `Engine` read from any engine build satisfies it — and
- *  `http` may be set back to `undefined`, which is how the schedule drops the
- *  HTTP probe while keeping the dial sweep. It stays assignable to
- *  `Engine["probes"]`, so a PUT of `{ ...engine, probes: draft }` typechecks. */
-export interface ProbeEngineProbes extends NonNullable<Engine["probes"]> {
+/** `engine.probes` with the wire-honest HTTP section. The generated schema
+ *  now carries `http` itself, but narrowly: no `null` slices (the Go struct
+ *  has no `omitempty`, so a stored schedule serves them back as `null`) and
+ *  no explicit `undefined` (which is how the schedule drops the HTTP probe
+ *  while keeping the dial sweep). So the section is REPLACED here, not
+ *  extended; the PUT site asserts back to the schema type — the engine
+ *  accepts both shapes. */
+export interface ProbeEngineProbes extends Omit<NonNullable<Engine["probes"]>, "http"> {
   http?: HTTPProbeConfig | undefined;
 }
 

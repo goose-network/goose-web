@@ -194,12 +194,15 @@ export function CheckField({
   id,
   label,
   hint,
+  error,
   checked,
   onChange,
 }: {
   id: string;
   label: string;
   hint?: string | undefined;
+  /** validation message; also sets aria-invalid (the other fields' rule) */
+  error?: string | null | undefined;
   checked: boolean;
   onChange: (v: boolean) => void;
 }) {
@@ -210,11 +213,17 @@ export function CheckField({
           id={id}
           type="checkbox"
           checked={checked}
-          aria-describedby={hint !== undefined ? `${id}-hint` : undefined}
+          aria-invalid={error !== null && error !== undefined ? true : undefined}
+          aria-describedby={describedBy(id, hint, error)}
           onChange={(e) => onChange(e.target.checked)}
         />
         <label htmlFor={id}>{label}</label>
       </div>
+      {error !== null && error !== undefined && (
+        <div className="field-error" id={`${id}-error`}>
+          {error}
+        </div>
+      )}
       {hint !== undefined && (
         <div className="field-hint" id={`${id}-hint`}>
           {hint}

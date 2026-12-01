@@ -83,9 +83,19 @@ async function apiDeleteIfPresent(path) {
 // request loops back into the engine instead of reaching a target. Playwright's
 // request.get() always sends origin-form, so this goes through node's client,
 // which puts a full URL on the request line when `path` is one.
-function proxyGet(targetUrl, timeoutMs = 10_000) {
-  const proxy = new URL(ENGINE_INBOUND);
+//
+// opts.auth ({user, pass}) rides Proxy-Authorization: Basic, for an inbound
+// that enables per-user auth; opts.proxyUrl overrides which listener to dial
+// (default ENGINE_INBOUND), so a test can drive a fixture inbound it seeded.
+function proxyGet(targetUrl, timeoutMs = 10_000, opts = {}) {
+  const proxy = new URL(opts.proxyUrl ?? ENGINE_INBOUND);
   const target = new URL(targetUrl);
+  const headers = { Host: target.host };
+  if (opts.auth !== undefined) {
+    const { user, pass } = opts.auth;
+    headers["Proxy-Authorization"] =
+      `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}`;
+  }
   return new Promise((resolve) => {
     const req = http.request(
       {
@@ -93,7 +103,7 @@ function proxyGet(targetUrl, timeoutMs = 10_000) {
         port: proxy.port || 80,
         method: "GET",
         path: targetUrl,
-        headers: { Host: target.host },
+        headers,
         timeout: timeoutMs,
       },
       (res) => {
@@ -1756,6 +1766,224 @@ await test("a probe run answers, or explains why it cannot", async () => {
     (await resultsCard.locator("tbody tr").count()) > 0
   ) {
     await resultsCard.locator(".path-strip").first().waitFor({ timeout: 5_000 });
+  }
+});
+
+await test("sticky sessions: form create, badge, and an empty panel", async () => {
+  // UI-only: no engine fixtures beyond what the form itself saves. The pool
+  // names an id no outbound has, so no scope can bind — the panel's empty
+  // state is the honest one, on a fresh engine AND a previously-used one.
+  const id = `e2e-sticky-form-${Date.now()}`;
+  const poolID = `${id}-pool`;
+  await page.goto(`${BASE}/inbounds`, { waitUntil: "networkidle" });
+  try {
+    await page.click("button:has-text('New inbound')");
+    await page.locator("#inb-id").fill(id);
+    await page.locator("#inb-listen").fill("127.0.0.1:18083");
+    await page.locator("#inb-pool").fill(poolID);
+    await page.locator("#inb-session").check();
+    await page.locator("#inb-session-exclusive").check();
+    await page.click("form button:has-text('Save')");
+    await page.waitForSelector(`tr:has-text('${id}')`, { timeout: 5_000 });
+
+    // The wire: the session spec rode the save, exclusive included.
+    const after = await api("inbounds");
+    const saved = after.find((i) => i.id === id);
+    assert.ok(saved !== undefined, "created sticky inbound missing from engine");
+    assert.deepEqual(saved.session, { exclusive: true }, "session spec did not round-trip");
+
+    // The pixels: the badge, then the panel with nothing bound yet.
+    const row = page.locator(`tr:has-text('${id}')`).first();
+    await row.locator(".pill:has-text('sticky·exclusive')").waitFor({ timeout: 5_000 });
+    await page.click(`button[aria-label='Sessions for ${id}']`);
+    const panel = page.locator("[data-testid='sticky-sessions']");
+    await panel.waitFor({ timeout: 5_000 });
+    await panel.locator(".empty-title:has-text('No bindings yet')").waitFor({ timeout: 10_000 });
+    assert.match(await panel.innerText(), new RegExp(id), "panel does not name its inbound");
+    await panel.locator("button:has-text('Close')").click();
+    await panel.waitFor({ state: "detached", timeout: 5_000 });
+  } finally {
+    // The form may still be open if an assertion failed mid-edit; cancel out
+    // (twice: the dirty guard asks first) so the delete below sees the table.
+    if ((await page.locator("#inb-id").count()) > 0) {
+      await page.click("form button:has-text('Cancel')");
+      await page.click("form button:has-text('Discard changes?')");
+    }
+    if ((await page.locator(`tr:has-text('${id}')`).count()) > 0) {
+      await confirmDelete(`tr:has-text('${id}')`);
+    }
+    const final = await api("inbounds");
+    assert.ok(!final.some((i) => i.id === id), "sticky form fixture leaked onto the engine");
+  }
+});
+
+await test("sticky sessions: seeded bindings view, real traffic, release", async () => {
+  // Fixtures, all uniquely named so a previously-used engine is safe: three
+  // direct outbounds, a pool over them, and an exclusive sticky inbound with
+  // two users. THREE members, not two: the release-avoid rule only moves a
+  // released scope when more than one member is free, and under exclusive the
+  // other user's pin is reserved — with two members the release would keep
+  // the old exit and prove nothing. The engine allocates bindings at
+  // CONFIG-WRITE time (rebuild's reconcile pass), so the view has assignments
+  // before any traffic — the requests below prove the pins actually carry
+  // traffic, not that they exist.
+  const stamp = Date.now();
+  const id = `e2e-sticky-${stamp}`;
+  const poolID = `${id}-pool`;
+  const obA = `${id}-a`;
+  const obB = `${id}-b`;
+  const obC = `${id}-c`;
+  const proxyUrl = "http://127.0.0.1:18082";
+  const users = [
+    { username: `${id}-alice`, password: "pw-a" },
+    { username: `${id}-bob`, password: "pw-b" },
+  ];
+  try {
+    await apiPost("outbounds", { id: obA, protocol: "direct", config: {} });
+    await apiPost("outbounds", { id: obB, protocol: "direct", config: {} });
+    await apiPost("outbounds", { id: obC, protocol: "direct", config: {} });
+    await apiPost("pools", { id: poolID, outbound_ids: [obA, obB, obC] });
+    await apiPost("inbounds", {
+      id,
+      protocol: "http",
+      listen: "127.0.0.1:18082",
+      session: { exclusive: true },
+      policy: { pool_id: poolID },
+      users,
+    });
+
+    // The wire: two one-to-one bindings, distinct members, nothing denied.
+    const view = await api(`inbounds/${id}/sticky`);
+    assert.equal(view.exclusive, true, "engine did not store exclusive");
+    const assignments = view.assignments ?? [];
+    assert.equal(assignments.length, 2, `expected 2 bindings, got ${JSON.stringify(view)}`);
+    const members = assignments.map((a) => a.outboundID);
+    assert.ok(
+      members.every((m) => m === obA || m === obB || m === obC) && members[0] !== members[1],
+      `exclusive bindings not one-to-one over the fixture pool: ${members}`,
+    );
+    assert.deepEqual(view.unassigned ?? [], [], "a three-member pool denied a scope");
+
+    // Real authenticated traffic through each user's pinned exit: the app's
+    // own origin answers (no external network). A 200 alone cannot tell the
+    // three identical direct members apart, so the metric row for each request
+    // must name the member the view assigned to that user — proving the PIN
+    // carried the traffic, not the pool's selector. Rows are written as the
+    // connection closes, a beat after the response reaches us: poll for them.
+    for (const u of users) {
+      const got = await proxyGet(`${BASE}/`, 10_000, {
+        proxyUrl,
+        auth: { user: u.username, pass: u.password },
+      });
+      assert.equal(got.status, 200, `proxied request as ${u.username}: ${got.status} ${got.error}`);
+    }
+    const pinnedBy = new Map(assignments.map((a) => [a.user, a.outboundID]));
+    const rode = new Map();
+    for (let i = 0; i < 40 && rode.size < users.length; i++) {
+      const rows = await api("metrics?n=1000");
+      for (const u of users) {
+        if (rode.has(u.username)) continue;
+        const m = rows.find(
+          (r) => r.inboundID === id && r.user === u.username && Array.isArray(r.chain) && r.chain.length > 0,
+        );
+        if (m !== undefined) rode.set(u.username, m);
+      }
+      if (rode.size < users.length) await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.equal(rode.size, users.length, "no metric row for each user's proxied request");
+    for (const u of users) {
+      assert.deepEqual(
+        rode.get(u.username).chain,
+        [pinnedBy.get(u.username)],
+        `${u.username} rode ${JSON.stringify(rode.get(u.username).chain)}, not its pin ${pinnedBy.get(u.username)}`,
+      );
+    }
+    // Wrong credentials fail closed at the listener, before any routing.
+    const denied = await proxyGet(`${BASE}/`, 10_000, {
+      proxyUrl,
+      auth: { user: users[0].username, pass: "wrong" },
+    });
+    assert.equal(denied.status, 407, `bad credentials answered ${denied.status}, not 407`);
+
+    // The pixels: badge, panel, both assignments with their usernames.
+    await page.goto(`${BASE}/inbounds`, { waitUntil: "networkidle" });
+    const row = page.locator(`tr:has-text('${id}')`).first();
+    await row.locator(".pill:has-text('sticky·exclusive')").waitFor({ timeout: 5_000 });
+    await page.click(`button[aria-label='Sessions for ${id}']`);
+    const panel = page.locator("[data-testid='sticky-sessions']");
+    await panel.waitFor({ timeout: 5_000 });
+    await panel.locator(`td:has-text('${users[0].username}')`).waitFor({ timeout: 10_000 });
+    const panelText = await panel.innerText();
+    for (const a of assignments) {
+      assert.ok(panelText.includes(a.user), `panel missing user ${a.user}`);
+      assert.ok(panelText.includes(a.outboundID), `panel missing member ${a.outboundID}`);
+    }
+    assert.match(panelText, /exclusive/, "panel does not show the exclusive state");
+
+    // Release alice's binding through the two-step control; the engine
+    // re-runs distribution immediately, so the panel's re-fetch must show
+    // her on the OTHER member (the release-avoid rule, two free members).
+    const aliceRow = panel.locator(`tbody tr:has-text('${users[0].username}')`);
+    const aliceBefore = assignments.find((a) => a.user === users[0].username).outboundID;
+    const releaseBtn = aliceRow.locator("button.danger");
+    await releaseBtn.click();
+    await aliceRow.locator("button.danger.armed").waitFor({ timeout: 5_000 });
+    await aliceRow.locator("button.danger.armed").click();
+    await page.waitForSelector(".toast:has-text('Released')", { timeout: 5_000 });
+    // Read the OUTBOUND cell only: the row's User cell holds the username,
+    // which contains the `-a` member id as a substring (`…-alice`), so a
+    // whole-row text check could never observe the move off member `-a`.
+    const aliceOutbound = () =>
+      aliceRow.locator("td").nth(1).innerText();
+    await page.waitForFunction(
+      (sel) => {
+        const panel = document.querySelector("[data-testid='sticky-sessions']");
+        if (panel === null) return false;
+        const rows = [...panel.querySelectorAll("tbody tr")];
+        const row = rows.find((tr) => tr.textContent.includes(sel.user));
+        if (row === undefined) return false;
+        const cell = row.querySelectorAll("td")[1];
+        return cell !== undefined && cell.textContent.trim() !== sel.old;
+      },
+      { user: users[0].username, old: aliceBefore },
+      { timeout: 10_000 },
+    );
+    const after = await api(`inbounds/${id}/sticky`);
+    const aliceAfter = (after.assignments ?? []).find((a) => a.user === users[0].username);
+    assert.ok(aliceAfter !== undefined, "released scope did not rebind");
+    assert.notEqual(aliceAfter.outboundID, aliceBefore, "release kept the old member despite a free alternative");
+    assert.equal((await aliceOutbound()).trim(), aliceAfter.outboundID, "panel outbound cell disagrees with the wire");
+
+    // Traffic still rides the NEW pin after the release — again proven by the
+    // metric row's chain, not just the 200.
+    const got = await proxyGet(`${BASE}/`, 10_000, {
+      proxyUrl,
+      auth: { user: users[0].username, pass: users[0].password },
+    });
+    assert.equal(got.status, 200, `post-release request: ${got.status} ${got.error}`);
+    let reborn;
+    for (let i = 0; i < 40 && reborn === undefined; i++) {
+      const rows = await api("metrics?n=1000");
+      reborn = rows.find(
+        (r) =>
+          r.inboundID === id &&
+          r.user === users[0].username &&
+          Array.isArray(r.chain) &&
+          r.chain[0] === aliceAfter.outboundID,
+      );
+      if (reborn === undefined) await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.ok(reborn !== undefined, "post-release traffic did not ride the new pin");
+  } finally {
+    await page.goto(`${BASE}/inbounds`, { waitUntil: "networkidle" });
+    if ((await page.locator(`tr:has-text('${id}')`).count()) > 0) {
+      await confirmDelete(`tr:has-text('${id}')`);
+    }
+    await apiDeleteIfPresent(`inbounds/${id}`);
+    await apiDeleteIfPresent(`pools/${poolID}`);
+    await apiDeleteIfPresent(`outbounds/${obA}`);
+    await apiDeleteIfPresent(`outbounds/${obB}`);
+    await apiDeleteIfPresent(`outbounds/${obC}`);
   }
 });
 

@@ -1004,7 +1004,13 @@ function ScheduledProbeCard({
       // putting a stale copy back would undo whatever else changed since this
       // card loaded. The probes section is the one this card edits, so it wins.
       const current = await goose.getEngine();
-      await goose.setEngine({ ...current, probes: draft });
+      // The draft is the wire-honest probes shape (nullable slices, explicit
+      // undefined to drop http); the generated schema type is narrower, so
+      // the PUT asserts back — the engine accepts both.
+      await goose.setEngine({
+        ...current,
+        probes: draft as NonNullable<Engine["probes"]>,
+      });
       toast("Probe schedule saved");
       refresh();
       engine.reload();

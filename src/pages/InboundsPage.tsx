@@ -1,17 +1,21 @@
 // src/pages/InboundsPage.tsx — CRUD over inbound listeners.
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useSdk } from "../sdk";
 import { useResource } from "../useResource";
+import { errMessage, useAsync } from "../useAsync";
 import { collect, hostPort, required } from "../validate";
+import { formatTime } from "../format";
 import { PageHeader } from "../components/PageHeader";
 import { DataTable, EmptyState, type Column } from "../components/DataTable";
 import { FormCard } from "../components/FormCard";
 import { ConfirmButton } from "../components/ConfirmButton";
+import { Notice, useToast } from "../components/Notice";
 import { SearchInput, matches } from "../components/SearchInput";
-import { SelectField, TextField, FieldGroup } from "../components/fields";
+import { CheckField, SelectField, TextField, FieldGroup } from "../components/fields";
 import { KvEditor } from "../components/KvEditor";
-import type { Inbound } from "@goose-network/goose-sdk";
+import { Goose, GooseApiError } from "@goose-network/goose-sdk";
+import type { Inbound, SessionAssignment, SessionSpec, StickyView } from "@goose-network/goose-sdk";
 import type { components } from "@goose-network/goose-sdk";
 import type { FilterSpec } from "./poolTypes";
 import { FILTERS, filterExample } from "./poolExamples";
@@ -22,6 +26,10 @@ type Policy = components["schemas"]["config.InboundPolicy"];
 export function InboundsPage() {
   const { goose } = useSdk();
   const [filter, setFilter] = useState("");
+  // The inbound whose sticky bindings are on show below the table (null =
+  // no panel). Separate from the form draft: viewing sessions never touches
+  // the dirty-form guard.
+  const [sessionsFor, setSessionsFor] = useState<string | null>(null);
 
   const r = useResource<Inbound>({
     api: {
@@ -44,8 +52,23 @@ export function InboundsPage() {
       collect({
         id: required(d.id, "An ID is required"),
         listen: hostPort(d.listen, "Use host:port, e.g. 127.0.0.1:8080"),
+        session: sessionRouteError(d),
       }),
   });
+
+  // Bumped on every open so the form re-mounts even when the draft identity
+  // repeats (New → New, or re-opening the same row): local form state — the
+  // stashed session spec — belongs to ONE edit, never the next draft opened
+  // without closing this form first.
+  const [formEpoch, setFormEpoch] = useState(0);
+  const openCreate = () => {
+    setFormEpoch((e) => e + 1);
+    r.startCreate();
+  };
+  const openEdit = (i: Inbound) => {
+    setFormEpoch((e) => e + 1);
+    r.startEdit(i);
+  };
 
   const items = useMemo(
     () =>
@@ -79,7 +102,20 @@ export function InboundsPage() {
       key: "chain",
       header: "Routing",
       className: "mono",
-      render: (i) => routingLabel(i.policy),
+      render: (i) => {
+        const sticky = sessionLabel(i.session);
+        return (
+          <>
+            {routingLabel(i.policy)}
+            {sticky !== null && (
+              <>
+                {" "}
+                <span className="pill ok">{sticky}</span>
+              </>
+            )}
+          </>
+        );
+      },
     },
     {
       key: "actions",
@@ -87,7 +123,22 @@ export function InboundsPage() {
       className: "actions",
       render: (i) => (
         <>
-          <button type="button" className="ghost" onClick={() => r.startEdit(i)}>
+          {i.session !== undefined && (
+            <>
+              <button
+                type="button"
+                className="ghost"
+                aria-label={`Sessions for ${i.id ?? ""}`}
+                aria-expanded={sessionsFor === (i.id ?? "")}
+                onClick={() =>
+                  setSessionsFor((cur) => (cur === (i.id ?? "") ? null : (i.id ?? "")))
+                }
+              >
+                Sessions
+              </button>{" "}
+            </>
+          )}
+          <button type="button" className="ghost" onClick={() => openEdit(i)}>
             Edit
           </button>{" "}
           <ConfirmButton onConfirm={() => void r.remove(i)} title={`Delete ${i.id ?? ""}`} />
@@ -102,7 +153,7 @@ export function InboundsPage() {
         title="Inbounds"
         sub="HTTP/SOCKS5 listeners clients connect to. Changes apply live."
         actions={
-          <button type="button" className="primary" onClick={r.startCreate}>
+          <button type="button" className="primary" onClick={openCreate}>
             New inbound
           </button>
         }
@@ -119,6 +170,11 @@ export function InboundsPage() {
           onDismissError={r.dismissSaveError}
         >
           <InboundForm
+            // Re-mount on every open (formEpoch): the form's local state — the
+            // stashed session spec — belongs to ONE inbound's edit. Edit B
+            // while A's form is still open swaps the draft without unmounting
+            // anything, so without a fresh key A's stash would ride into B.
+            key={formEpoch}
             draft={r.draft}
             setDraft={r.setDraft}
             fieldErrors={r.fieldErrors}
@@ -149,7 +205,7 @@ export function InboundsPage() {
                 title="No inbounds configured"
                 hint="Clients need at least one listener to connect through."
                 action={
-                  <button type="button" className="primary" onClick={r.startCreate}>
+                  <button type="button" className="primary" onClick={openCreate}>
                     New inbound
                   </button>
                 }
@@ -160,6 +216,16 @@ export function InboundsPage() {
           }
         />
       </div>
+
+      {sessionsFor !== null && (
+        <SessionsPanel
+          // Re-mount per inbound so the fetch state (and any 404/503 notice)
+          // belongs to the inbound on show, never the previously viewed one.
+          key={sessionsFor}
+          inboundID={sessionsFor}
+          onClose={() => setSessionsFor(null)}
+        />
+      )}
     </>
   );
 }
@@ -171,6 +237,201 @@ export function routingLabel(policy: Policy | undefined): string {
   if (policy?.outbound_id) return `outbound ${policy.outbound_id}`;
   if (policy?.pool_id) return `pool ${policy.pool_id}`;
   return "any";
+}
+
+// sessionLabel badges a sticky inbound in the Routing column. Presence of
+// the session object opts in (the engine's Sticky() is s != nil), so an
+// empty {} is still sticky. null = not sticky, no badge.
+export function sessionLabel(session: SessionSpec | undefined): string | null {
+  if (session === undefined) return null;
+  return session.exclusive === true ? "sticky·exclusive" : "sticky";
+}
+
+// sessionRouteError mirrors the engine's validateInboundSession exactly: a
+// session needs a pool route — the inbound's policy.pool_id, or any user's
+// policy.pool_id override. Chain/outbound routes are NOT rejected here even
+// though a session can't stick to them per scope, because the engine accepts
+// such configs (the router fails closed per scope instead); the form must
+// not be stricter than the API it saves to.
+export function sessionRouteError(draft: Inbound): string | null {
+  if (draft.session === undefined) return null;
+  if (draft.policy?.pool_id) return null;
+  if ((draft.users ?? []).some((u) => u.policy?.pool_id)) return null;
+  return "Sticky sessions need a pool route: set the pool, or a per-user pool override.";
+}
+
+// The empty username names the no-auth scope of a userless inbound; the
+// panel spells it out instead of showing a blank cell.
+function userLabel(user: string | undefined): string {
+  return user === undefined || user === "" ? "(no auth)" : user;
+}
+
+// The panel's fetch outcome. useAsync flattens errors to strings, which
+// loses the HTTP status the 404/503 branches need, so the fetch itself
+// captures the status and always resolves — useAsync still provides the
+// run sequencing and reload.
+type SessionsFetch =
+  | { kind: "ok"; view: StickyView }
+  | { kind: "gone" }
+  | { kind: "unavailable" }
+  | { kind: "error"; message: string };
+
+async function fetchSessions(goose: Goose, inboundID: string): Promise<SessionsFetch> {
+  try {
+    return { kind: "ok", view: await goose.getStickySessions(inboundID) };
+  } catch (err) {
+    if (err instanceof GooseApiError && err.status === 404) return { kind: "gone" };
+    if (err instanceof GooseApiError && err.status === 503) return { kind: "unavailable" };
+    return { kind: "error", message: errMessage(err) };
+  }
+}
+
+// SessionsPanel shows one saved sticky inbound's durable bindings below the
+// table (the ProvidersStatusCard placement — a view, not an editor, so it
+// stays out of the form/dirty-guard flow). Release drops one binding and the
+// engine re-runs distribution immediately; the panel re-fetches to show
+// where the scope landed.
+function SessionsPanel({
+  inboundID,
+  onClose,
+}: {
+  inboundID: string;
+  onClose: () => void;
+}) {
+  const { goose } = useSdk();
+  const { toast } = useToast();
+  const { data, loading, reload } = useAsync(
+    () => fetchSessions(goose, inboundID),
+    [goose, inboundID],
+  );
+
+  const release = async (user: string | undefined) => {
+    try {
+      const ok = await goose.releaseStickySession(inboundID, user || undefined);
+      toast(
+        ok
+          ? `Released ${userLabel(user)} on “${inboundID}”`
+          : `No binding for ${userLabel(user)} on “${inboundID}”`,
+        ok ? "good" : "bad",
+      );
+    } catch (err) {
+      toast(`Could not release ${userLabel(user)}: ${errMessage(err)}`, "bad");
+    }
+    reload();
+  };
+
+  const view = data?.kind === "ok" ? data.view : undefined;
+  const assignments = view?.assignments ?? [];
+  const unassigned = view?.unassigned ?? [];
+
+  const columns: Array<Column<SessionAssignment>> = [
+    {
+      key: "user",
+      header: "User",
+      render: (a) =>
+        a.user === undefined || a.user === "" ? (
+          <span className="hint" style={{ margin: 0 }}>
+            (no auth)
+          </span>
+        ) : (
+          <span className="mono">{a.user}</span>
+        ),
+    },
+    {
+      key: "outbound",
+      header: "Outbound",
+      className: "mono",
+      render: (a) => a.outboundID ?? "—",
+    },
+    {
+      key: "assigned",
+      header: "Assigned at",
+      className: "nowrap",
+      render: (a) => formatTime(a.assignedAt),
+    },
+    {
+      key: "actions",
+      header: <span className="sr-only">Actions</span>,
+      className: "actions",
+      render: (a) => (
+        <ConfirmButton
+          label="Release"
+          className="danger"
+          onConfirm={() => void release(a.user)}
+          title={`Release ${userLabel(a.user)}`}
+        />
+      ),
+    },
+  ];
+
+  return (
+    <div className="card" data-testid="sticky-sessions">
+      <div className="card-head">
+        <h3>
+          Sticky sessions — <span className="mono">{inboundID}</span>{" "}
+          {view !== undefined && (
+            <span className={view.exclusive === true ? "pill warn" : "pill ok"}>
+              {view.exclusive === true ? "exclusive" : "shared"}
+            </span>
+          )}
+        </h3>
+        <span className="spacer" />
+        <button type="button" onClick={reload} disabled={loading}>
+          Refresh
+        </button>
+        <button type="button" className="ghost" onClick={onClose}>
+          Close
+        </button>
+      </div>
+
+      {data?.kind === "gone" && (
+        <Notice kind="info">
+          “{inboundID}” has no sticky sessions — it was deleted, or its session
+          spec was removed.{" "}
+          <button type="button" className="ghost" onClick={onClose}>
+            Close
+          </button>
+        </Notice>
+      )}
+      {data?.kind === "unavailable" && (
+        <Notice kind="info">
+          This engine has no sticky-session support (older engine version).
+        </Notice>
+      )}
+      {data?.kind === "error" && (
+        <Notice>
+          {data.message}{" "}
+          <button type="button" className="ghost" onClick={reload}>
+            Retry
+          </button>
+        </Notice>
+      )}
+
+      {(data === undefined || data.kind === "ok") && (
+        <>
+          {unassigned.length > 0 && (
+            <Notice>
+              Fail closed — no exit assigned:{" "}
+              {unassigned.map((u) => userLabel(u)).join(", ")}
+            </Notice>
+          )}
+          <DataTable
+            caption={`Sticky session assignments for ${inboundID}`}
+            columns={columns}
+            rows={assignments}
+            rowKey={(a) => a.scope ?? a.user ?? ""}
+            loading={loading}
+            empty={
+              <EmptyState
+                title="No bindings yet"
+                hint="Bindings are allocated when the config is saved (and after a release), not by traffic. If this stays empty, the pool route does not resolve — check the pool id and its members, then save again."
+              />
+            }
+          />
+        </>
+      )}
+    </div>
+  );
 }
 
 function InboundForm({
@@ -199,6 +460,25 @@ function InboundForm({
   };
   const setUserPolicy = (i: number, patch: Partial<Policy>) =>
     setUser(i, { policy: { ...(users[i]!.policy ?? {}), ...patch } });
+
+  // The session spec the draft had before the toggle last switched off, so
+  // unchecking and re-checking restores the exclusive flag instead of
+  // silently resetting it (the stashedParams rule from the pool form).
+  const stashedSession = useRef<SessionSpec | undefined>(undefined);
+  const setSession = (on: boolean) => {
+    const next = { ...draft };
+    if (on) {
+      next.session = { ...(stashedSession.current ?? {}) };
+    } else {
+      stashedSession.current = draft.session;
+      // Presence is the opt-in: an absent session must stay absent from the
+      // saved JSON, not ride along as null/undefined.
+      delete next.session;
+    }
+    setDraft(next);
+  };
+  const setExclusive = (exclusive: boolean) =>
+    set({ session: { ...(draft.session ?? {}), exclusive } });
 
   return (
     <>
@@ -259,6 +539,26 @@ function InboundForm({
           onChange={(pool_id) => setPolicy({ pool_id })}
         />
       </div>
+
+      <CheckField
+        id="inb-session"
+        label="Sticky sessions"
+        hint="Pin one exit proxy per user (or per no-auth listener): the assignment survives restarts and only changes when the member leaves the pool or an operator releases it. Needs a pool route."
+        error={fieldErrors.session}
+        checked={draft.session !== undefined}
+        onChange={setSession}
+      />
+      {draft.session !== undefined && (
+        <div style={{ marginLeft: 24 }}>
+          <CheckField
+            id="inb-session-exclusive"
+            label="Exclusive isolation"
+            hint="One-to-one: a proxy assigned to one user is never shared with another. When users outnumber pool members, the extra users fail closed instead of sharing."
+            checked={draft.session.exclusive === true}
+            onChange={setExclusive}
+          />
+        </div>
+      )}
 
       <FieldGroup
         id="inb-filters"
@@ -346,7 +646,10 @@ function InboundForm({
   );
 }
 
-function normalize(inb: Inbound): Inbound {
+// normalize materializes the containers the form edits. The session spec
+// rides the spread untouched: absent stays absent (presence is the opt-in)
+// and exclusive round-trips. Exported for the page tests (normalizePool rule).
+export function normalize(inb: Inbound): Inbound {
   return {
     ...inb,
     users: (inb.users ?? []).map((u) => ({

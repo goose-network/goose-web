@@ -26,9 +26,12 @@ import { pathHaystack } from "./pathGraph";
 import { REASON_LABELS } from "./probeSpec";
 import "../charts/charts.css";
 
-/** The pinned SDK's generated `RequestMetric` predates the engine's failure
- *  classification and its observed network path, so the wire type is widened
- *  here — the same pattern runApi.ts uses for the probe fields. `reason` is a
+/** The SDK's generated `RequestMetric` now carries the failure classification
+ *  and the observed network path, but models them narrowly: durations as a
+ *  literal enum and leg/node kinds as closed unions. The wire type is widened
+ *  here — the same pattern runApi.ts uses for the probe fields — because an
+ *  older engine may still send a legacy kind (`"pass-through"`) and a duration
+ *  is any nanosecond count, not one of six sample values. `reason` is a
  *  stable slug on failed rows (`dns_timeout`, `connect_refused`,
  *  `proxy_timeout`, ... — the same vocabulary probe results carry); rows from
  *  an older engine, and rows the engine could not classify, have none. `path`
@@ -37,7 +40,7 @@ import "../charts/charts.css";
  *  as nodes, one edge per leg the engine observed — including one per failed
  *  pool-failover attempt. Absent on rows from an older engine and on rows
  *  recorded before path observation existed. */
-export interface RequestMetric extends SdkRequestMetric {
+export interface RequestMetric extends Omit<SdkRequestMetric, "path"> {
   reason?: string;
   path?: PathGraph;
 }
