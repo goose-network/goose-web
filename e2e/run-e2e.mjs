@@ -2231,7 +2231,7 @@ await test("sticky sessions: chain route pins the last hop", async () => {
 
 await test("anti-scraping pacing: form create, badge, and wire round-trip", async () => {
   // UI-only: pacing is independent of routing, so the inbound needs no pool.
-  // The six knobs ride the save verbatim and the Routing column badges the
+  // The nine knobs ride the save verbatim and the Routing column badges the
   // active spec. Mirrors the sticky-form test's create → wire → pixels → cleanup.
   const id = `e2e-pacing-form-${Date.now()}`;
   await page.goto(`${BASE}/inbounds`, { waitUntil: "networkidle" });
@@ -2243,19 +2243,26 @@ await test("anti-scraping pacing: form create, badge, and wire round-trip", asyn
     await page.locator("#inb-pacing-concurrency").fill("2");
     await page.locator("#inb-pacing-rate").fill("0.5");
     await page.locator("#inb-pacing-burst").fill("1");
+    await page.locator("#inb-pacing-total-concurrency").fill("2");
+    await page.locator("#inb-pacing-total-rate").fill("0.5");
     await page.locator("#inb-pacing-delay-mean").fill("1200");
     await page.locator("#inb-pacing-delay-stddev").fill("400");
     await page.click("form button:has-text('Save')");
     await page.waitForSelector(`tr:has-text('${id}')`, { timeout: 5_000 });
 
-    // The wire: every knob round-tripped, the fractional rate included.
-    // delay_max_ms rides as an explicit 0 — the Go struct has no omitempty on
-    // it, and 0 is the "default to mean + 4×stddev" sentinel the engine keeps.
+    // The wire: every knob round-tripped, the fractional rates included.
+    // delay_max_ms and total_burst ride as explicit 0s — the Go struct has no
+    // omitempty on them, and 0 is the "default" sentinel the engine keeps
+    // (mean + 4×stddev for the delay cap, 1 for the total burst).
     const saved = (await api("inbounds")).find((i) => i.id === id);
     assert.ok(saved !== undefined, "created paced inbound missing from engine");
     assert.deepEqual(
       saved.pacing,
-      { concurrency: 2, rate_per_second: 0.5, burst: 1, delay_mean_ms: 1200, delay_stddev_ms: 400, delay_max_ms: 0 },
+      {
+        concurrency: 2, rate_per_second: 0.5, burst: 1,
+        total_concurrency: 2, total_rate_per_second: 0.5, total_burst: 0,
+        delay_mean_ms: 1200, delay_stddev_ms: 400, delay_max_ms: 0,
+      },
       "pacing spec did not round-trip",
     );
 
@@ -2334,6 +2341,162 @@ await test("anti-scraping pacing: the last-hop delay shapes real traffic; negati
     await apiDeleteIfPresent(`inbounds/${fast}`);
     await apiDeleteIfPresent(`inbounds/${bad}`);
     await apiDeleteIfPresent(`outbounds/${ob}`);
+  }
+});
+
+await test("anti-scraping pacing: total budgets cap the aggregate across exits", async () => {
+  // The TOTAL knobs are ONE budget per inbound, shared by every exit — not a
+  // per-exit budget copied onto each member. Fixture: two addressless direct
+  // exits behind a roundrobin pool, so consecutive requests ride DIFFERENT
+  // exits. A per-exit-only implementation of the total knob would hand each
+  // exit its own fresh bucket/slot and the aggregate ceiling would silently
+  // double — both parts below discriminate exactly that mutant.
+  const stamp = Date.now();
+  const id = `e2e-total-pacing-${stamp}`;
+  const xa = `${id}-xa`;
+  const xb = `${id}-xb`;
+  const pool = `${id}-pool`;
+  const rateIn = `${id}-rate`;
+  const concIn = `${id}-conc`;
+  const bad = `${id}-bad`;
+  // 18196-18198, not 18096-18098: a long-running fixture from another session
+  // (/tmp/proxy.py) holds 18098 on this host, and the 1808x block is this
+  // suite's own. The listen callback's `once("error")` guard surfaces a
+  // collision as a test failure instead of a hang.
+  const rateUrl = "http://127.0.0.1:18196";
+  const concUrl = "http://127.0.0.1:18197";
+
+  // Part B's slow target: answers after 1500ms and watermarks how many
+  // requests it serves CONCURRENTLY. Connection: close makes the engine tear
+  // the bridge down promptly at response end, so completion timestamps (and
+  // the slot release) track the target, not lingering keep-alives.
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  const completions = [];
+  const slowTarget = http.createServer((req, res) => {
+    inFlight++;
+    maxConcurrent = Math.max(maxConcurrent, inFlight);
+    req.resume();
+    setTimeout(() => {
+      inFlight--;
+      completions.push(Date.now());
+      res.writeHead(200, { "Content-Type": "text/plain", Connection: "close" });
+      res.end("ok");
+    }, 1500);
+  });
+
+  const timed = async (targetUrl, proxyUrl) => {
+    const t0 = Date.now();
+    const got = await proxyGet(targetUrl, 10_000, { proxyUrl });
+    return { ms: Date.now() - t0, status: got.status, error: got.error };
+  };
+
+  try {
+    await apiPost("outbounds", { id: xa, protocol: "direct", config: {} });
+    await apiPost("outbounds", { id: xb, protocol: "direct", config: {} });
+    await apiPost("pools", {
+      id: pool,
+      outbound_ids: [xa, xb],
+      selector: { type: "roundrobin", params: {} },
+    });
+
+    // Part A — total rate. 5/s aggregate (burst defaults to 1) means ~200ms
+    // between admissions NO MATTER which exit serves the request. Four
+    // sequential requests: the 2nd and 4th each wait a full spacing, and the
+    // run spans three gaps (~600ms). Per-exit-only mutant: roundrobin
+    // alternates exits, each with a fresh 1-token bucket, so request 2 admits
+    // instantly on the OTHER exit — r2.ms collapses and the test fails.
+    await apiPost("inbounds", {
+      id: rateIn, protocol: "http", listen: "127.0.0.1:18196",
+      policy: { pool_id: pool },
+      pacing: { total_rate_per_second: 5 },
+    });
+    const runs = [];
+    for (let i = 0; i < 4; i++) runs.push(await timed(`${BASE}/`, rateUrl));
+    for (const [i, r] of runs.entries()) {
+      assert.equal(r.status, 200, `total-rate request ${i + 1}: ${r.status} ${r.error}`);
+    }
+    const totalMs = runs.reduce((s, r) => s + r.ms, 0);
+    assert.ok(
+      runs[1].ms >= 150,
+      `request 2 took ${runs[1].ms}ms — the total rate did not span exits (per-exit buckets?)`,
+    );
+    assert.ok(
+      runs[3].ms >= 150,
+      `request 4 took ${runs[3].ms}ms — the total rate did not span exits (per-exit buckets?)`,
+    );
+    assert.ok(
+      totalMs >= 550,
+      `4 requests at 5/s aggregate spanned only ${totalMs}ms (< 550) — the budget is not inbound-wide`,
+    );
+    // Two-sided: a slower-than-configured total bucket (e.g. a hardcoded 1/s
+    // mutant) must fail too — three 200ms gaps plus request overhead stay far
+    // below 1500ms, while 1/s spacing alone would span ~3000ms.
+    assert.ok(
+      totalMs < 1500,
+      `4 requests at 5/s aggregate spanned ${totalMs}ms (>= 1500) — the total rate is slower than configured`,
+    );
+    assert.ok(
+      runs[1].ms < 600 && runs[3].ms < 600,
+      `spaced requests took ${runs[1].ms}/${runs[3].ms}ms — each 5/s gap must be ~200ms, not a slower hardcoded rate`,
+    );
+
+    // Part B — total concurrency. One slot for the WHOLE inbound: two
+    // parallel requests to a 1500ms target must serialize even though
+    // roundrobin aims them at different exits. Per-exit-only mutant: each
+    // exit admits its own request, the target sees 2 concurrent — fails.
+    await new Promise((resolve, reject) => {
+      slowTarget.once("error", reject);
+      slowTarget.listen(18198, "127.0.0.1", resolve);
+    });
+    await apiPost("inbounds", {
+      id: concIn, protocol: "http", listen: "127.0.0.1:18197",
+      policy: { pool_id: pool },
+      pacing: { total_concurrency: 1 },
+    });
+    const [b1, b2] = await Promise.all([
+      timed("http://127.0.0.1:18198/", concUrl),
+      timed("http://127.0.0.1:18198/", concUrl),
+    ]);
+    assert.equal(b1.status, 200, `total-concurrency request 1: ${b1.status} ${b1.error}`);
+    assert.equal(b2.status, 200, `total-concurrency request 2: ${b2.status} ${b2.error}`);
+    assert.equal(
+      maxConcurrent, 1,
+      `slow target saw ${maxConcurrent} concurrent requests — the total slot is not inbound-wide`,
+    );
+    assert.equal(completions.length, 2, "slow target did not serve both requests");
+    const gap = Math.max(...completions) - Math.min(...completions);
+    assert.ok(
+      gap >= 1200,
+      `completions only ${gap}ms apart (< 1200) — the second request did not wait for the first's slot`,
+    );
+
+    // Part C — the engine's write-time validation names the total knob.
+    // apiPost asserts success, so the negative spec rides raw. The listen
+    // port is never bound: the 400 lands before any listener starts.
+    const res = await page.request.post(`${BASE}/api/inbounds`, {
+      data: {
+        id: bad, protocol: "http", listen: "127.0.0.1:18196",
+        pacing: { total_concurrency: -1 },
+      },
+    });
+    assert.equal(res.status(), 400, `negative total_concurrency answered ${res.status()}, not 400`);
+    assert.match(await res.text(), /pacing\.total_concurrency/, "400 body does not name the knob");
+    assert.ok(!(await api("inbounds")).some((i) => i.id === bad), "the rejected inbound was created anyway");
+  } finally {
+    slowTarget.closeAllConnections();
+    await new Promise((resolve) => slowTarget.close(resolve));
+    await apiDeleteIfPresent(`inbounds/${rateIn}`);
+    await apiDeleteIfPresent(`inbounds/${concIn}`);
+    await apiDeleteIfPresent(`inbounds/${bad}`);
+    await apiDeleteIfPresent(`pools/${pool}`);
+    await apiDeleteIfPresent(`outbounds/${xa}`);
+    await apiDeleteIfPresent(`outbounds/${xb}`);
+    const leaked = await api("inbounds");
+    assert.ok(
+      !leaked.some((i) => i.id === rateIn || i.id === concIn || i.id === bad),
+      "total-pacing fixtures leaked onto the engine",
+    );
   }
 });
 

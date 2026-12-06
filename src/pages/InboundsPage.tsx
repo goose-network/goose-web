@@ -271,16 +271,19 @@ export function sessionRouteError(draft: Inbound): string | null {
   return "Sticky sessions need a pool or chain route: set the pool or chain, or a per-user override.";
 }
 
-// pacingActive mirrors the engine's PacingSpec.Active(): any one of the four
-// shaping knobs being positive turns the gate on. A present-but-all-zero spec
-// is inert (burst alone sizes a bucket that does not exist), so it gets no
-// badge — the table must not claim pacing the engine will not apply.
+// pacingActive mirrors the engine's PacingSpec.Active(): any one of the six
+// shaping knobs being positive turns the gate on (the four per-exit knobs plus
+// total_concurrency / total_rate_per_second). A present-but-all-zero spec is
+// inert (burst or total_burst alone sizes a bucket that does not exist), so it
+// gets no badge — the table must not claim pacing the engine will not apply.
 function pacingActive(p: PacingSpec): boolean {
   return (
     (p.concurrency ?? 0) > 0 ||
     (p.rate_per_second ?? 0) > 0 ||
     (p.delay_mean_ms ?? 0) > 0 ||
-    (p.delay_stddev_ms ?? 0) > 0
+    (p.delay_stddev_ms ?? 0) > 0 ||
+    (p.total_concurrency ?? 0) > 0 ||
+    (p.total_rate_per_second ?? 0) > 0
   );
 }
 
@@ -304,6 +307,9 @@ export function pacingError(draft: Inbound): string | null {
   if ((p.concurrency ?? 0) < 0) return "pacing.concurrency must not be negative";
   if ((p.rate_per_second ?? 0) < 0) return "pacing.rate_per_second must not be negative";
   if ((p.burst ?? 0) < 0) return "pacing.burst must not be negative";
+  if ((p.total_concurrency ?? 0) < 0) return "pacing.total_concurrency must not be negative";
+  if ((p.total_rate_per_second ?? 0) < 0) return "pacing.total_rate_per_second must not be negative";
+  if ((p.total_burst ?? 0) < 0) return "pacing.total_burst must not be negative";
   if ((p.delay_mean_ms ?? 0) < 0 || (p.delay_stddev_ms ?? 0) < 0 || (p.delay_max_ms ?? 0) < 0)
     return "pacing delay parameters must not be negative";
   return null;
@@ -546,6 +552,7 @@ function InboundForm({
   };
   const setPacingKnob = (patch: Partial<PacingSpec>) =>
     set({ pacing: { ...(draft.pacing ?? {}), ...patch } });
+  const pacing: PacingSpec = draft.pacing ?? {};
 
   return (
     <>
@@ -630,7 +637,7 @@ function InboundForm({
       <CheckField
         id="inb-pacing"
         label="Anti-scraping pacing"
-        hint="Shape this inbound's traffic at the LAST hop — the exit proxy's dial to the target — so the site sees a slow, jittery, human-like pattern instead of a scraper's burst. Each exit proxy gets its own budget (per account with sticky sessions). The engine's own probes ride unpaced."
+        hint="Shape this inbound's traffic at the LAST hop — the exit proxy's dial to the target — so the site sees a slow, jittery, human-like pattern instead of a scraper's burst. Each exit proxy gets its own budget; with sticky sessions each user's bound exit carries its own budget — accounts sharing an exit share it unless exclusive isolation is on. The total knobs cap the aggregate across all exits. The engine's own probes ride unpaced."
         error={fieldErrors.pacing}
         checked={draft.pacing !== undefined}
         onChange={setPacing}
@@ -665,6 +672,36 @@ function InboundForm({
               hint="Token-bucket burst size. 0 defaults to 1 (smooth spacing) when a rate is set."
               value={draft.pacing.burst ?? 0}
               onChange={(burst) => setPacingKnob({ burst })}
+            />
+          </div>
+          <div className="row">
+            <NumberField
+              id="inb-pacing-total-concurrency"
+              label="Total concurrency"
+              min={0}
+              placeholder="unlimited"
+              hint="Simultaneous in-flight requests across ALL exits of this inbound combined — the ceiling the target sees no matter how many exits the route rides. 0 = unlimited."
+              value={pacing.total_concurrency ?? 0}
+              onChange={(total_concurrency) => setPacingKnob({ total_concurrency })}
+            />
+            <NumberField
+              id="inb-pacing-total-rate"
+              label="Total rate / second"
+              min={0}
+              step="any"
+              placeholder="unlimited"
+              hint="Requests per second across ALL exits combined. Fractions allowed (0.5 = one every 2s). 0 = unlimited."
+              value={pacing.total_rate_per_second ?? 0}
+              onChange={(total_rate_per_second) => setPacingKnob({ total_rate_per_second })}
+            />
+            <NumberField
+              id="inb-pacing-total-burst"
+              label="Total burst"
+              min={0}
+              placeholder="1"
+              hint="Token-bucket burst size for the total rate. 0 defaults to 1 (smooth spacing) when a total rate is set."
+              value={pacing.total_burst ?? 0}
+              onChange={(total_burst) => setPacingKnob({ total_burst })}
             />
           </div>
           <div className="row">

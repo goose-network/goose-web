@@ -4,7 +4,7 @@
 // of anti-scraping pacing. The pure suite (InboundsPage.test.ts) proves the
 // RULES (badge mirrors Active(), the engine-mirroring negative check,
 // normalize's round-trip); this proves the PAGE applies them: the toggle
-// actually writes/removes the pacing spec on the save payload, the six knobs
+// actually writes/removes the pacing spec on the save payload, the nine knobs
 // edit it (including a fractional rate), a negative knob renders the field
 // error and blocks the API call, and the stash never rides into another draft.
 
@@ -89,6 +89,9 @@ describe("InboundsPage pacing form wiring", () => {
     expect(screen.getByLabelText("Concurrency")).toBeTruthy();
     expect(screen.getByLabelText("Rate / second")).toBeTruthy();
     expect(screen.getByLabelText("Burst")).toBeTruthy();
+    expect(screen.getByLabelText("Total concurrency")).toBeTruthy();
+    expect(screen.getByLabelText("Total rate / second")).toBeTruthy();
+    expect(screen.getByLabelText("Total burst")).toBeTruthy();
     expect(screen.getByLabelText("Delay mean (ms)")).toBeTruthy();
     expect(screen.getByLabelText("Delay stddev (ms)")).toBeTruthy();
     expect(screen.getByLabelText("Delay max (ms)")).toBeTruthy();
@@ -126,6 +129,83 @@ describe("InboundsPage pacing form wiring", () => {
       delay_stddev_ms: 400,
       delay_max_ms: 3000,
     });
+  });
+
+  it("edits the total-budget knobs onto the save payload (create)", async () => {
+    const c = calls();
+    setSdk({ calls: c });
+    renderPage();
+    await openNewForm();
+    fireEvent.click(pacingToggle());
+
+    fireEvent.change(screen.getByLabelText("Total concurrency"), { target: { value: "2" } });
+    fireEvent.change(screen.getByLabelText("Total rate / second"), { target: { value: "0.5" } });
+    fireEvent.change(screen.getByLabelText("Total burst"), { target: { value: "3" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(c.saved.length).toBe(1));
+    expect(c.saved[0]!.pacing).toEqual({
+      total_concurrency: 2,
+      total_rate_per_second: 0.5,
+      total_burst: 3,
+    });
+  });
+
+  it("a negative total knob blocks the save with the engine's field error", async () => {
+    const c = calls();
+    setSdk({ calls: c });
+    renderPage();
+    await openNewForm();
+    fireEvent.click(pacingToggle());
+    fireEvent.change(screen.getByLabelText("Total concurrency"), { target: { value: "-1" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(document.getElementById("inb-pacing-error")).toBeTruthy(),
+    );
+    expect(c.saved.length).toBe(0);
+    expect(document.getElementById("inb-pacing-error")!.textContent).toBe(
+      "pacing.total_concurrency must not be negative",
+    );
+
+    // Correcting the knob clears the error and lets the save through.
+    fireEvent.change(screen.getByLabelText("Total concurrency"), { target: { value: "2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(c.saved.length).toBe(1));
+    expect(document.getElementById("inb-pacing-error")).toBeNull();
+  });
+
+  it("total knobs survive the toggle stash like every other knob", async () => {
+    const c = calls();
+    setSdk({ calls: c });
+    renderPage();
+    await openNewForm();
+    fireEvent.click(pacingToggle());
+    fireEvent.change(screen.getByLabelText("Total rate / second"), { target: { value: "2.5" } });
+
+    fireEvent.click(pacingToggle()); // stashes {total_rate_per_second:2.5}
+    fireEvent.click(pacingToggle()); // restores
+    expect(
+      (screen.getByLabelText("Total rate / second") as HTMLInputElement).value,
+    ).toBe("2.5");
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(c.saved.length).toBe(1));
+    expect(c.saved[0]!.pacing).toEqual({ total_rate_per_second: 2.5 });
+  });
+
+  it("the toggle hint no longer claims unconditional per-account budgets", async () => {
+    const c = calls();
+    setSdk({ calls: c });
+    renderPage();
+    await openNewForm();
+    const hint = document.getElementById("inb-pacing-hint")!.textContent ?? "";
+    expect(hint).not.toContain("per account with sticky sessions");
+    // Precise wording: bound exit carries the budget; sharing is explicit.
+    expect(hint).toContain("bound exit carries its own budget");
+    expect(hint).toContain("accounts sharing an exit share it unless exclusive isolation is on");
+    // And the aggregate knobs are advertised.
+    expect(hint).toContain("total knobs cap the aggregate across all exits");
   });
 
   it("uncheck + re-check restores the stashed knobs", async () => {
@@ -229,5 +309,48 @@ describe("InboundsPage pacing form wiring", () => {
     expect(await screen.findByText("paced")).toBeTruthy();
     // Only the active row badges; the inert {} spec saves fine but shapes nothing.
     expect(screen.getAllByText("paced").length).toBe(1);
+  });
+
+  it("badges a total-only spec; total_burst alone stays inert — and edit exposes the total knobs", async () => {
+    const c = calls();
+    const totalOnly: Inbound = {
+      id: "in-total",
+      protocol: "http",
+      listen: "127.0.0.1:18082",
+      pacing: { total_concurrency: 1 },
+      policy: { pool_id: "p" },
+    };
+    const totalRateOnly: Inbound = {
+      id: "in-total-rate",
+      protocol: "http",
+      listen: "127.0.0.1:18083",
+      pacing: { total_rate_per_second: 0.5 },
+      policy: { pool_id: "p" },
+    };
+    const burstOnly: Inbound = {
+      id: "in-burst",
+      protocol: "http",
+      listen: "127.0.0.1:18084",
+      pacing: { total_burst: 5 },
+      policy: { pool_id: "p" },
+    };
+    setSdk({ inbounds: [totalOnly, totalRateOnly, burstOnly], calls: c });
+    renderPage();
+
+    // Both total-only rows badge (the aggregate gate paces); the burst-only
+    // row does not — total_burst sizes a bucket that does not exist.
+    expect((await screen.findAllByText("paced")).length).toBe(2);
+
+    // Edit exposes the same knobs with the saved values (create AND edit).
+    fireEvent.click(screen.getAllByRole("button", { name: "Edit" })[0]!);
+    expect(pacingToggle().checked).toBe(true);
+    expect(
+      (screen.getByLabelText("Total concurrency") as HTMLInputElement).value,
+    ).toBe("1");
+    fireEvent.change(screen.getByLabelText("Total concurrency"), { target: { value: "4" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(c.saved.length).toBe(1));
+    expect(c.saved[0]!.id).toBe("in-total");
+    expect(c.saved[0]!.pacing).toEqual({ total_concurrency: 4 });
   });
 });
