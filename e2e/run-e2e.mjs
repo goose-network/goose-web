@@ -9,6 +9,7 @@
 import { chromium } from "playwright-core";
 import assert from "node:assert/strict";
 import http from "node:http";
+import net from "node:net";
 
 const BASE = process.env.E2E_BASE_URL ?? "http://127.0.0.1:4173";
 // The engine's HTTP inbound, as declared in .github/workflows/ci.yml.
@@ -73,6 +74,74 @@ async function apiDeleteIfPresent(path) {
     res.status() === 200 || res.status() === 204 || res.status() === 404,
     `DELETE /api/${path} -> ${res.status()}`,
   );
+}
+
+// The engine applies config writes ASYNCHRONOUSLY: POST 201 means STORED,
+// then the watch goroutine runs router.Rebuild() (sticky bindings, pacing
+// gates) and reconcile() (listener bind). On a loaded CI runner that lag can
+// exceed the gap between the POST and the next assert: a GET /sticky in the
+// window 404s, and traffic to the new listener gets ECONNREFUSED.
+//
+// waitListener closes the DOMINANT race (POST -> first watch pass) by proving
+// the listener is bound. It does NOT strictly prove the router saw the POST:
+// rebuild() snapshots inbounds EARLY (router.go, before the slow outbound
+// build), while reconcile() re-reads the store FRESH — so a POST landing
+// mid-pass can be bound by that pass while the router only learns it on the
+// NEXT pass. The follow-up pass is guaranteed (the write's notification is
+// queued), but the first read/traffic can beat it. So router-derived reads
+// poll the dependent state itself (apiSticky / untilApplied below), never
+// infer it from the bind alone. Poll-connect, never a fixed sleep.
+function waitListener(port, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve, reject) => {
+    const attempt = () => {
+      const sock = net.connect({ host: "127.0.0.1", port });
+      sock.once("connect", () => {
+        sock.destroy();
+        resolve();
+      });
+      sock.once("error", () => {
+        sock.destroy();
+        if (Date.now() > deadline) {
+          reject(new Error(`listener 127.0.0.1:${port} never came up within ${timeoutMs}ms`));
+        } else {
+          setTimeout(attempt, 25);
+        }
+      });
+    };
+    attempt();
+  });
+}
+
+// GET /sticky is served from ROUTER state (policy.inbounds), which only exists
+// once a Rebuild pass has seen the inbound. Poll past the residual bind-before-
+// rebuild window (see waitListener) until 200; a non-404 error or the deadline
+// surfaces through the same assert api() would have made.
+async function apiSticky(id, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  let status = 0;
+  for (;;) {
+    const res = await page.request.get(`${BASE}/api/inbounds/${id}/sticky`);
+    status = res.status();
+    if (status === 200) return res.json();
+    if (status !== 404 || Date.now() > deadline) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal(status, 200, `GET /api/inbounds/${id}/sticky -> ${status}`);
+}
+
+// Retry a measurement ONLY while it shows the precise "router has not applied
+// the inbound yet" signature (gate absent -> traffic flows unpaced/unshaped).
+// A genuinely broken engine never satisfies `applied`, so this still fails
+// loud — it just waits out the residual async window instead of racing it.
+// Returns the last attempt so the caller's own assertions name the failure.
+async function untilApplied(measure, applied, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const out = await measure();
+    if (applied(out) || Date.now() > deadline) return out;
+    await new Promise((r) => setTimeout(r, 50));
+  }
 }
 
 // Helper: one real request through the engine's HTTP inbound.
@@ -1802,6 +1871,12 @@ await test("sticky sessions: form create, badge, and an empty panel", async () =
     await page.locator("#inb-session-exclusive").check();
     await page.click("form button:has-text('Save')");
     await page.waitForSelector(`tr:has-text('${id}')`, { timeout: 5_000 });
+    // The Sessions panel reads ROUTER state (GET /sticky), which only exists
+    // after the async rebuild — wait for the listener, then poll the sticky
+    // endpoint itself so the panel cannot open into the residual
+    // bind-before-rebuild window (see waitListener).
+    await waitListener(18083);
+    await apiSticky(id);
 
     // The wire: the session spec rode the save, exclusive included.
     const after = await api("inbounds");
@@ -1868,9 +1943,15 @@ await test("sticky sessions: seeded bindings view, real traffic, release", async
       policy: { pool_id: poolID },
       users,
     });
+    // The POST only STORES the inbound; the watch goroutine rebuilds the
+    // router (allocating the bindings) and binds the listener afterwards.
+    // Wait for the listener, then poll the sticky view itself — the bind alone
+    // does not prove the rebuild saw this POST (residual window, see
+    // waitListener).
+    await waitListener(18082);
 
     // The wire: two one-to-one bindings, distinct members, nothing denied.
-    const view = await api(`inbounds/${id}/sticky`);
+    const view = await apiSticky(id);
     assert.equal(view.exclusive, true, "engine did not store exclusive");
     const assignments = view.assignments ?? [];
     assert.equal(assignments.length, 2, `expected 2 bindings, got ${JSON.stringify(view)}`);
@@ -2067,11 +2148,16 @@ await test("sticky sessions: chain route pins the last hop", async () => {
       policy: { chain_id: chainID },
       users,
     });
+    // Same async-rebuild window as the pool test: wait for THIS inbound's
+    // listener, then poll the sticky view itself. The rebuild that installs
+    // this inbound reads the whole store, so the front inbound (18088, written
+    // earlier) is live by then too.
+    await waitListener(18087);
 
     // The wire: two one-to-one bindings over the chain's EXIT pool, distinct
     // members, nothing denied — allocated at config-write time, before any
     // traffic.
-    const view = await api(`inbounds/${id}/sticky`);
+    const view = await apiSticky(id);
     assert.equal(view.exclusive, true, "engine did not store exclusive");
     const assignments = view.assignments ?? [];
     assert.equal(assignments.length, 2, `expected 2 bindings, got ${JSON.stringify(view)}`);
@@ -2306,13 +2392,24 @@ await test("anti-scraping pacing: the last-hop delay shapes real traffic; negati
       id: fast, protocol: "http", listen: "127.0.0.1:18085",
       policy: { outbound_id: ob },
     });
+    // Listeners bind on the async rebuild; a bare TCP connect consumes no
+    // pacing budget (no request is dispatched). The bind alone does not prove
+    // the gate is installed (residual window, see waitListener), so the paced
+    // measurement retries ONLY while it shows the gate-absent signature (a
+    // 200 faster than the constant delay). A delay-ignoring mutant stays fast
+    // on every attempt and still fails the floor assert below.
+    await waitListener(18084);
+    await waitListener(18085);
 
     const timed = async (proxyUrl) => {
       const t0 = Date.now();
       const got = await proxyGet(`${BASE}/`, 10_000, { proxyUrl });
       return { ms: Date.now() - t0, status: got.status, error: got.error };
     };
-    const pacedRun = await timed(pacedUrl);
+    const pacedRun = await untilApplied(
+      () => timed(pacedUrl),
+      (r) => r.status === 200 && r.ms >= DELAY - 50,
+    );
     const fastRun = await timed(fastUrl);
     assert.equal(pacedRun.status, 200, `paced request: ${pacedRun.status} ${pacedRun.error}`);
     assert.equal(fastRun.status, 200, `unpaced request: ${fastRun.status} ${fastRun.error}`);
@@ -2411,8 +2508,21 @@ await test("anti-scraping pacing: total budgets cap the aggregate across exits",
       policy: { pool_id: pool },
       pacing: { total_rate_per_second: 5 },
     });
-    const runs = [];
-    for (let i = 0; i < 4; i++) runs.push(await timed(`${BASE}/`, rateUrl));
+    // Listener up; the bare connect dispatches no request, so the total
+    // bucket still starts full. The bind alone does not prove the gate is
+    // installed (residual window, see waitListener), so retry the 4-run
+    // sequence ONLY while it shows the gate-absent signature (request 2
+    // admits instantly). A per-exit-only mutant stays fast on every attempt
+    // and still fails the floors below.
+    await waitListener(18196);
+    const runs = await untilApplied(
+      async () => {
+        const rs = [];
+        for (let i = 0; i < 4; i++) rs.push(await timed(`${BASE}/`, rateUrl));
+        return rs;
+      },
+      (rs) => rs.every((r) => r.status === 200) && rs[1].ms >= 150,
+    );
     for (const [i, r] of runs.entries()) {
       assert.equal(r.status, 200, `total-rate request ${i + 1}: ${r.status} ${r.error}`);
     }
@@ -2454,10 +2564,28 @@ await test("anti-scraping pacing: total budgets cap the aggregate across exits",
       policy: { pool_id: pool },
       pacing: { total_concurrency: 1 },
     });
-    const [b1, b2] = await Promise.all([
-      timed("http://127.0.0.1:18198/", concUrl),
-      timed("http://127.0.0.1:18198/", concUrl),
-    ]);
+    await waitListener(18197);
+    // Reset the watermark per attempt: an ungated attempt in the residual
+    // bind-before-rebuild window must not poison the gated measurement. Both
+    // requests have fully completed (Connection: close) before the reset, so
+    // inFlight is back to 0. Retry ONLY while the pair shows the gate-absent
+    // signature (2 concurrent at the target); a per-exit-only mutant shows it
+    // on every attempt and still fails the watermark assert below.
+    const [b1, b2] = await untilApplied(
+      async () => {
+        maxConcurrent = 0;
+        completions.length = 0;
+        return Promise.all([
+          timed("http://127.0.0.1:18198/", concUrl),
+          timed("http://127.0.0.1:18198/", concUrl),
+        ]);
+      },
+      ([r1, r2]) =>
+        r1.status === 200 && r2.status === 200 &&
+        maxConcurrent === 1 && completions.length === 2 &&
+        Math.max(...completions) - Math.min(...completions) >= 1200,
+      10_000,
+    );
     assert.equal(b1.status, 200, `total-concurrency request 1: ${b1.status} ${b1.error}`);
     assert.equal(b2.status, 200, `total-concurrency request 2: ${b2.status} ${b2.error}`);
     assert.equal(
