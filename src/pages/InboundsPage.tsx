@@ -257,16 +257,18 @@ export function sessionLabel(session: SessionSpec | undefined): string | null {
 }
 
 // sessionRouteError mirrors the engine's validateInboundSession exactly: a
-// session needs a pool route — the inbound's policy.pool_id, or any user's
-// policy.pool_id override. Chain/outbound routes are NOT rejected here even
-// though a session can't stick to them per scope, because the engine accepts
-// such configs (the router fails closed per scope instead); the form must
-// not be stricter than the API it saves to.
+// session needs a pool or chain route — the inbound's policy.pool_id or
+// policy.chain_id, or any user's pool_id/chain_id override. Chains are
+// accepted because their last layer distributes when it is a pool (the
+// router pins it per scope); outbound-only routes are still rejected, and
+// empty-string ids are not routes. The form must not be stricter than the
+// API it saves to.
 export function sessionRouteError(draft: Inbound): string | null {
   if (draft.session === undefined) return null;
-  if (draft.policy?.pool_id) return null;
-  if ((draft.users ?? []).some((u) => u.policy?.pool_id)) return null;
-  return "Sticky sessions need a pool route: set the pool, or a per-user pool override.";
+  if (draft.policy?.pool_id || draft.policy?.chain_id) return null;
+  if ((draft.users ?? []).some((u) => u.policy?.pool_id || u.policy?.chain_id))
+    return null;
+  return "Sticky sessions need a pool or chain route: set the pool or chain, or a per-user override.";
 }
 
 // pacingActive mirrors the engine's PacingSpec.Active(): any one of the four
@@ -471,7 +473,7 @@ function SessionsPanel({
             empty={
               <EmptyState
                 title="No bindings yet"
-                hint="Bindings are allocated when the config is saved (and after a release), not by traffic. If this stays empty, the pool route does not resolve — check the pool id and its members, then save again."
+                hint="Bindings are allocated when the config is saved (and after a release), not by traffic. If this stays empty, the exit pool does not resolve — check the pool id (or the chain's last-layer pool) and its members, then save again."
               />
             }
           />
@@ -608,7 +610,7 @@ function InboundForm({
       <CheckField
         id="inb-session"
         label="Sticky sessions"
-        hint="Pin one exit proxy per user (or per no-auth listener): the assignment survives restarts and only changes when the member leaves the pool or an operator releases it. Needs a pool route."
+        hint="Pin one exit proxy per user (or per no-auth listener): the assignment survives restarts and only changes when the member leaves the pool or an operator releases it. Needs a pool route, or a chain whose last layer is a pool."
         error={fieldErrors.session}
         checked={draft.session !== undefined}
         onChange={setSession}

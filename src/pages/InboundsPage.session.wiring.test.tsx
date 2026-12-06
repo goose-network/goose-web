@@ -232,6 +232,32 @@ describe("InboundsPage sticky form wiring", () => {
     await waitFor(() => expect(c.saved.length).toBe(1));
     expect(document.getElementById("inb-session-error")).toBeNull();
   });
+
+  it("per-user chain override clears the session route error", async () => {
+    const c = calls();
+    setSdk({ calls: c });
+    renderPage();
+    await openNewForm();
+    fireEvent.click(stickyToggle());
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(document.getElementById("inb-session-error")).toBeTruthy(),
+    );
+    expect(c.saved.length).toBe(0);
+
+    // A per-user CHAIN override clears it too: the engine accepts a chain
+    // whose last layer distributes when it is a pool, so the form must not
+    // demand a pool id here.
+    fireEvent.click(screen.getByRole("button", { name: "Add user" }));
+    fireEvent.change(screen.getByLabelText("Per-user chain for user 1"), {
+      target: { value: "c2" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(c.saved.length).toBe(1));
+    expect(document.getElementById("inb-session-error")).toBeNull();
+    expect(c.saved[0]!.users?.[0]?.policy?.chain_id).toBe("c2");
+  });
 });
 
 describe("InboundsPage sticky panel wiring", () => {

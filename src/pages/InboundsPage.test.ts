@@ -63,7 +63,7 @@ describe("sessionRouteError", () => {
     expect(sessionRouteError({ ...base, users: [{ username: "u" }] })).toBeNull();
   });
 
-  it("rejects a session with no pool anywhere", () => {
+  it("rejects a session with no pool or chain anywhere", () => {
     expect(sessionRouteError({ ...base, session: {} })).not.toBeNull();
     expect(
       sessionRouteError({ ...base, session: {}, policy: { outbound_id: "ob" } }),
@@ -89,15 +89,39 @@ describe("sessionRouteError", () => {
     ).toBeNull();
   });
 
-  it("mirrors the engine: chain routes do not excuse a missing pool, and an empty pool id is not a pool", () => {
+  it("mirrors the engine: a chain route counts (its last layer distributes when it is a pool), but an empty id is not a route", () => {
+    // Inbound-level chain: accepted, shape-only — even with an empty pool id
+    // alongside it (the chain alone is a route).
     expect(
       sessionRouteError({ ...base, session: {}, policy: { chain_id: "c", pool_id: "" } }),
-    ).not.toBeNull();
+    ).toBeNull();
+    // Per-user chain override with no inbound route at all.
+    expect(
+      sessionRouteError({
+        ...base,
+        session: { exclusive: true },
+        users: [
+          { username: "a", policy: { outbound_id: "ob" } },
+          { username: "b", policy: { chain_id: "c" } },
+        ],
+      }),
+    ).toBeNull();
+    // Empty-string ids are not routes, at either level.
     expect(
       sessionRouteError({
         ...base,
         session: {},
         users: [{ username: "a", policy: { pool_id: "" } }],
+      }),
+    ).not.toBeNull();
+    expect(
+      sessionRouteError({ ...base, session: {}, policy: { chain_id: "" } }),
+    ).not.toBeNull();
+    expect(
+      sessionRouteError({
+        ...base,
+        session: {},
+        users: [{ username: "a", policy: { chain_id: "" } }],
       }),
     ).not.toBeNull();
   });

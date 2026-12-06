@@ -934,6 +934,7 @@ await test("metrics page renders the dashboard", async () => {
   // instead of leaving a baffling assertion about proxy nodes.
   const outbounds = await api("outbounds");
   assert.ok(Array.isArray(outbounds) && outbounds.length > 0, "engine reports no outbounds");
+  const configuredIDs = new Set(outbounds.map((o) => o.id));
   const nonDirect = outbounds.filter((o) => o.protocol !== "direct");
   assert.deepEqual(
     nonDirect.map((o) => `${o.id}:${o.protocol}`),
@@ -971,7 +972,23 @@ await test("metrics page renders the dashboard", async () => {
     const metricRows = await api("metrics?n=1000");
     assert.ok(Array.isArray(metricRows), "GET /api/metrics did not return a list");
     observed = metricRows.filter((m) => m.path && Array.isArray(m.path.nodes));
-    driven = observed.filter((m) => targetHost(m.target) === appHost);
+    driven = observed.filter(
+      (m) =>
+        targetHost(m.target) === appHost &&
+        // On a reused engine, an earlier run's chain-route sticky test left
+        // rows for THIS same app origin that legitimately rode its http
+        // front (the fixture is deleted, the metric rows are durable). The
+        // premise is "a direct-only engine's direct route records no proxy":
+        // rows naming a now-deleted front are history, not this engine's
+        // current fleet. Keep only rows whose proxies are all still
+        // configured — on a fresh engine that is every row, unchanged.
+        // A proxy node's id is "proxy:<outboundID>[#attempt]" (the bare id
+        // rides n.outboundID); a server node ("server:<addr>", no outbound)
+        // is never "still configured", so history rows drop out either way.
+        (m.path.nodes ?? [])
+          .filter((n) => n.kind === "proxy")
+          .every((n) => n.outboundID !== undefined && configuredIDs.has(n.outboundID)),
+    );
     if (driven.length === 0) await new Promise((r) => setTimeout(r, 250));
   }
   assert.ok(observed.length > 0, "no metric row carried an observed path (`path.nodes`)");
@@ -1984,6 +2001,231 @@ await test("sticky sessions: seeded bindings view, real traffic, release", async
     await apiDeleteIfPresent(`outbounds/${obA}`);
     await apiDeleteIfPresent(`outbounds/${obB}`);
     await apiDeleteIfPresent(`outbounds/${obC}`);
+  }
+});
+
+await test("sticky sessions: chain route pins the last hop", async () => {
+  // A chain route participates in sticky distribution when its LAST layer is
+  // a pool: each user's binding pins that exit pool to one member, while the
+  // prefix layers keep per-request selection. Fixture: a clean forwarding
+  // front (its own no-auth inbound pinned to direct-1 — NOT the 18080
+  // listener, whose chain-default/pool-default route carries the ghost
+  // member, and chain layers do not fail over), two http outbounds pointing
+  // at it behind a roundrobin pool, and THREE addressless direct exits:
+  // direct's DialThrough passes the front's tunnel through unchanged, so
+  // traffic physically leaves via the front while the metric row's chain
+  // names the SELECTED exit — the only honest way to tell identical direct
+  // members apart. Three exits, not two, for the release-avoid rule: under
+  // exclusive the other user's pin is reserved, and a release only moves
+  // when more than one member is free.
+  const stamp = Date.now();
+  const id = `e2e-sticky-chain-${stamp}`;
+  const front = `${id}-front`;
+  const frontsPool = `${id}-fronts`;
+  const exitsPool = `${id}-exits`;
+  const chainID = `${id}-chain`;
+  const f1 = `${id}-f1`;
+  const f2 = `${id}-f2`;
+  const xa = `${id}-xa`;
+  const xb = `${id}-xb`;
+  const xc = `${id}-xc`;
+  const exits = [xa, xb, xc];
+  const fronts = [f1, f2];
+  const proxyUrl = "http://127.0.0.1:18087";
+  const users = [
+    { username: `${id}-alice`, password: "pw-a" },
+    { username: `${id}-bob`, password: "pw-b" },
+  ];
+  // The sticky id is a strict PREFIX of every other fixture id (and of the
+  // usernames), so a substring row selector would match the front row too.
+  // `td:text-is` matches the ID cell EXACTLY — only the sticky inbound's row.
+  const rowSel = `tr:has(td:text-is('${id}'))`;
+  try {
+    await apiPost("inbounds", {
+      id: front,
+      protocol: "http",
+      listen: "127.0.0.1:18088",
+      policy: { outbound_id: "direct-1" },
+    });
+    await apiPost("outbounds", { id: f1, protocol: "http", config: { address: "127.0.0.1:18088" } });
+    await apiPost("outbounds", { id: f2, protocol: "http", config: { address: "127.0.0.1:18088" } });
+    await apiPost("outbounds", { id: xa, protocol: "direct", config: {} });
+    await apiPost("outbounds", { id: xb, protocol: "direct", config: {} });
+    await apiPost("outbounds", { id: xc, protocol: "direct", config: {} });
+    await apiPost("pools", {
+      id: frontsPool,
+      outbound_ids: fronts,
+      selector: { type: "roundrobin", params: {} },
+    });
+    await apiPost("pools", { id: exitsPool, outbound_ids: exits });
+    await apiPost("chains", { id: chainID, layers: [frontsPool, exitsPool] });
+    await apiPost("inbounds", {
+      id,
+      protocol: "http",
+      listen: "127.0.0.1:18087",
+      session: { exclusive: true },
+      policy: { chain_id: chainID },
+      users,
+    });
+
+    // The wire: two one-to-one bindings over the chain's EXIT pool, distinct
+    // members, nothing denied — allocated at config-write time, before any
+    // traffic.
+    const view = await api(`inbounds/${id}/sticky`);
+    assert.equal(view.exclusive, true, "engine did not store exclusive");
+    const assignments = view.assignments ?? [];
+    assert.equal(assignments.length, 2, `expected 2 bindings, got ${JSON.stringify(view)}`);
+    const members = assignments.map((a) => a.outboundID);
+    assert.ok(
+      members.every((m) => exits.includes(m)) && members[0] !== members[1],
+      `exclusive chain bindings not one-to-one over the exit pool: ${members}`,
+    );
+    assert.deepEqual(view.unassigned ?? [], [], "a three-member exit pool denied a scope");
+    const pinnedBy = new Map(assignments.map((a) => [a.user, a.outboundID]));
+
+    // Real authenticated traffic: ≥4 requests per user. Every metric row must
+    // be a TWO-hop chain whose LAST hop is the user's pin, while the FIRST hop
+    // (the prefix) rotates over BOTH fronts — proving the pin rides the last
+    // layer only and the prefix keeps per-request selection. Rows land as the
+    // connection closes, a beat after the response: poll for them.
+    const rowsBy = new Map(users.map((u) => [u.username, []]));
+    for (const u of users) {
+      for (let i = 0; i < 5; i++) {
+        const got = await proxyGet(`${BASE}/`, 10_000, {
+          proxyUrl,
+          auth: { user: u.username, pass: u.password },
+        });
+        assert.equal(got.status, 200, `proxied request as ${u.username}: ${got.status} ${got.error}`);
+      }
+    }
+    for (let i = 0; i < 40; i++) {
+      const rows = await api("metrics?n=1000");
+      for (const u of users) {
+        rowsBy.set(
+          u.username,
+          rows.filter(
+            (r) => r.inboundID === id && r.user === u.username && Array.isArray(r.chain) && r.chain.length > 0,
+          ),
+        );
+      }
+      if (users.every((u) => rowsBy.get(u.username).length >= 4)) break;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    for (const u of users) {
+      const rows = rowsBy.get(u.username);
+      assert.ok(rows.length >= 4, `${u.username}: only ${rows.length} metric rows, wanted ≥4`);
+      const seenFronts = new Set();
+      for (const m of rows) {
+        assert.equal(m.chain.length, 2, `${u.username} rode ${JSON.stringify(m.chain)}, not a two-hop chain`);
+        assert.equal(
+          m.chain[m.chain.length - 1],
+          pinnedBy.get(u.username),
+          `${u.username} rode exit ${m.chain[m.chain.length - 1]}, not its pin ${pinnedBy.get(u.username)}`,
+        );
+        assert.ok(fronts.includes(m.chain[0]), `${u.username} prefix hop ${m.chain[0]} is not a front`);
+        seenFronts.add(m.chain[0]);
+      }
+      assert.ok(
+        fronts.every((f) => seenFronts.has(f)),
+        `${u.username}: prefix never rotated over both fronts (saw ${[...seenFronts]}) — the pin leaked into the prefix`,
+      );
+    }
+
+    // Wrong credentials fail closed at the listener, before any routing.
+    const denied = await proxyGet(`${BASE}/`, 10_000, {
+      proxyUrl,
+      auth: { user: users[0].username, pass: "wrong" },
+    });
+    assert.equal(denied.status, 407, `bad credentials answered ${denied.status}, not 407`);
+
+    // The pixels: badge, panel, both users with their pinned exits.
+    await page.goto(`${BASE}/inbounds`, { waitUntil: "networkidle" });
+    const row = page.locator(rowSel).first();
+    await row.locator(".pill:has-text('sticky·exclusive')").waitFor({ timeout: 5_000 });
+    await page.click(`button[aria-label='Sessions for ${id}']`);
+    const panel = page.locator("[data-testid='sticky-sessions']");
+    await panel.waitFor({ timeout: 5_000 });
+    await panel.locator(`td:has-text('${users[0].username}')`).waitFor({ timeout: 10_000 });
+    const panelText = await panel.innerText();
+    for (const a of assignments) {
+      assert.ok(panelText.includes(a.user), `panel missing user ${a.user}`);
+      assert.ok(panelText.includes(a.outboundID), `panel missing exit ${a.outboundID}`);
+    }
+    assert.match(panelText, /exclusive/, "panel does not show the exclusive state");
+
+    // Release alice through the two-step danger control; the engine re-runs
+    // distribution immediately. Wire, panel cell and post-release traffic
+    // must all agree on the NEW pin — read from chain[LAST], never chain[0]:
+    // the first hop is the rotating front, not the exit.
+    const aliceRow = panel.locator(`tbody tr:has-text('${users[0].username}')`);
+    const aliceBefore = pinnedBy.get(users[0].username);
+    const releaseBtn = aliceRow.locator("button.danger");
+    await releaseBtn.click();
+    await aliceRow.locator("button.danger.armed").waitFor({ timeout: 5_000 });
+    await aliceRow.locator("button.danger.armed").click();
+    await page.waitForSelector(".toast:has-text('Released')", { timeout: 5_000 });
+    await page.waitForFunction(
+      (sel) => {
+        const panel = document.querySelector("[data-testid='sticky-sessions']");
+        if (panel === null) return false;
+        const rows = [...panel.querySelectorAll("tbody tr")];
+        const row = rows.find((tr) => tr.textContent.includes(sel.user));
+        if (row === undefined) return false;
+        const cell = row.querySelectorAll("td")[1];
+        return cell !== undefined && cell.textContent.trim() !== sel.old;
+      },
+      { user: users[0].username, old: aliceBefore },
+      { timeout: 10_000 },
+    );
+    const after = await api(`inbounds/${id}/sticky`);
+    const aliceAfter = (after.assignments ?? []).find((a) => a.user === users[0].username);
+    assert.ok(aliceAfter !== undefined, "released scope did not rebind");
+    assert.ok(exits.includes(aliceAfter.outboundID), `rebound exit ${aliceAfter.outboundID} left the exit pool`);
+    assert.notEqual(aliceAfter.outboundID, aliceBefore, "release kept the old member despite a free alternative");
+    assert.equal(
+      (await aliceRow.locator("td").nth(1).innerText()).trim(),
+      aliceAfter.outboundID,
+      "panel outbound cell disagrees with the wire",
+    );
+
+    const got = await proxyGet(`${BASE}/`, 10_000, {
+      proxyUrl,
+      auth: { user: users[0].username, pass: users[0].password },
+    });
+    assert.equal(got.status, 200, `post-release request: ${got.status} ${got.error}`);
+    let reborn;
+    for (let i = 0; i < 40 && reborn === undefined; i++) {
+      const rows = await api("metrics?n=1000");
+      reborn = rows.find(
+        (r) =>
+          r.inboundID === id &&
+          r.user === users[0].username &&
+          Array.isArray(r.chain) &&
+          r.chain.length === 2 &&
+          r.chain[r.chain.length - 1] === aliceAfter.outboundID,
+      );
+      if (reborn === undefined) await new Promise((r) => setTimeout(r, 250));
+    }
+    assert.ok(reborn !== undefined, "post-release traffic did not ride the new pin as its last hop");
+    assert.ok(fronts.includes(reborn.chain[0]), `post-release prefix ${reborn.chain[0]} is not a front`);
+  } finally {
+    await page.goto(`${BASE}/inbounds`, { waitUntil: "networkidle" });
+    if ((await page.locator(rowSel).count()) > 0) {
+      await confirmDelete(rowSel);
+    }
+    await apiDeleteIfPresent(`inbounds/${id}`);
+    await apiDeleteIfPresent(`chains/${chainID}`);
+    await apiDeleteIfPresent(`pools/${frontsPool}`);
+    await apiDeleteIfPresent(`pools/${exitsPool}`);
+    for (const ob of [...fronts, ...exits]) {
+      await apiDeleteIfPresent(`outbounds/${ob}`);
+    }
+    await apiDeleteIfPresent(`inbounds/${front}`);
+    const leaked = await api("inbounds");
+    assert.ok(
+      !leaked.some((i) => i.id === id || i.id === front),
+      "chain-sticky fixtures leaked onto the engine",
+    );
   }
 });
 
