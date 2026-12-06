@@ -2,10 +2,19 @@
 // the engine's resolution order (chain > outbound > pool > any) so the table
 // shows the route traffic actually takes, not just the fields that are set.
 // Also the sticky-session badge, the session-route check (which must mirror
-// the engine's validator exactly), and normalize's session round-trip.
+// the engine's validator exactly), the anti-scraping pacing badge/validation
+// (mirroring PacingSpec.Active and validateInboundPacing), and normalize's
+// session/pacing round-trip.
 
 import { describe, expect, it } from "vitest";
-import { normalize, routingLabel, sessionLabel, sessionRouteError } from "./InboundsPage";
+import {
+  normalize,
+  pacingError,
+  pacingLabel,
+  routingLabel,
+  sessionLabel,
+  sessionRouteError,
+} from "./InboundsPage";
 import type { Inbound } from "@goose-network/goose-sdk";
 
 describe("routingLabel", () => {
@@ -108,5 +117,92 @@ describe("normalize session round-trip", () => {
 
   it("keeps a bare sticky spec sticky", () => {
     expect(normalize({ ...base, session: {} }).session).toEqual({});
+  });
+});
+
+describe("pacingLabel", () => {
+  it("is null when the inbound has no pacing", () => {
+    expect(pacingLabel(undefined)).toBeNull();
+  });
+
+  it("is null for an inert spec — presence alone does not pace (mirrors Active())", () => {
+    expect(pacingLabel({})).toBeNull();
+    expect(pacingLabel({ concurrency: 0, rate_per_second: 0 })).toBeNull();
+    // A burst alone sizes a bucket that does not exist: still inert.
+    expect(pacingLabel({ burst: 5 })).toBeNull();
+    expect(pacingLabel({ delay_max_ms: 100 })).toBeNull();
+  });
+
+  it("badges any single positive shaping knob", () => {
+    expect(pacingLabel({ concurrency: 1 })).toBe("paced");
+    expect(pacingLabel({ rate_per_second: 0.5 })).toBe("paced");
+    expect(pacingLabel({ delay_mean_ms: 1 })).toBe("paced");
+    expect(pacingLabel({ delay_stddev_ms: 1 })).toBe("paced");
+  });
+});
+
+describe("pacingError", () => {
+  const base: Inbound = { id: "in", protocol: "http", listen: "127.0.0.1:8080" };
+
+  it("never fires without pacing", () => {
+    expect(pacingError(base)).toBeNull();
+  });
+
+  it("accepts an all-zero spec — inert is valid, the form is not stricter than the API", () => {
+    expect(pacingError({ ...base, pacing: {} })).toBeNull();
+    expect(pacingError({ ...base, pacing: { burst: 5 } })).toBeNull();
+  });
+
+  it("rejects each negative knob with the engine's message", () => {
+    expect(pacingError({ ...base, pacing: { concurrency: -1 } })).toBe(
+      "pacing.concurrency must not be negative",
+    );
+    expect(pacingError({ ...base, pacing: { rate_per_second: -0.5 } })).toBe(
+      "pacing.rate_per_second must not be negative",
+    );
+    expect(pacingError({ ...base, pacing: { burst: -2 } })).toBe(
+      "pacing.burst must not be negative",
+    );
+    expect(pacingError({ ...base, pacing: { delay_mean_ms: -10 } })).toBe(
+      "pacing delay parameters must not be negative",
+    );
+    expect(pacingError({ ...base, pacing: { delay_stddev_ms: -10 } })).toBe(
+      "pacing delay parameters must not be negative",
+    );
+    expect(pacingError({ ...base, pacing: { delay_max_ms: -10 } })).toBe(
+      "pacing delay parameters must not be negative",
+    );
+  });
+
+  it("names the first offending knob in the engine's switch order", () => {
+    expect(
+      pacingError({ ...base, pacing: { concurrency: -1, rate_per_second: -1 } }),
+    ).toBe("pacing.concurrency must not be negative");
+  });
+
+  it("accepts a valid fractional spec", () => {
+    expect(
+      pacingError({
+        ...base,
+        pacing: { concurrency: 2, rate_per_second: 0.5, burst: 1, delay_mean_ms: 1200, delay_stddev_ms: 400 },
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("normalize pacing round-trip", () => {
+  const base: Inbound = { id: "in", protocol: "http", listen: "127.0.0.1:8080" };
+
+  it("keeps an absent pacing absent — presence is the opt-in", () => {
+    expect("pacing" in normalize(base)).toBe(false);
+  });
+
+  it("round-trips the knobs untouched", () => {
+    const pacing = { concurrency: 2, rate_per_second: 0.5, delay_mean_ms: 1200, delay_stddev_ms: 400 };
+    expect(normalize({ ...base, pacing }).pacing).toEqual(pacing);
+  });
+
+  it("keeps a bare inert spec present (the engine decides activity, not normalize)", () => {
+    expect(normalize({ ...base, pacing: {} }).pacing).toEqual({});
   });
 });

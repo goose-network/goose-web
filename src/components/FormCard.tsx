@@ -105,6 +105,13 @@ export function FormCard({
         <h2>{title}</h2>
       </div>
       <form
+        // The app validates every field itself (useResource's validate →
+        // fieldErrors → the field's own error message + aria-invalid). Native
+        // constraint validation must not pre-empt that: a NumberField's min
+        // would otherwise block the submit silently, with the browser's own
+        // bubble instead of the app's message — and the save would never run
+        // to report the error. noValidate hands every check to the app.
+        noValidate
         onSubmit={(e) => {
           e.preventDefault();
           onSave();

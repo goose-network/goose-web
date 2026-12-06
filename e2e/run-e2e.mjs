@@ -1987,6 +1987,114 @@ await test("sticky sessions: seeded bindings view, real traffic, release", async
   }
 });
 
+await test("anti-scraping pacing: form create, badge, and wire round-trip", async () => {
+  // UI-only: pacing is independent of routing, so the inbound needs no pool.
+  // The six knobs ride the save verbatim and the Routing column badges the
+  // active spec. Mirrors the sticky-form test's create → wire → pixels → cleanup.
+  const id = `e2e-pacing-form-${Date.now()}`;
+  await page.goto(`${BASE}/inbounds`, { waitUntil: "networkidle" });
+  try {
+    await page.click("button:has-text('New inbound')");
+    await page.locator("#inb-id").fill(id);
+    await page.locator("#inb-listen").fill("127.0.0.1:18084");
+    await page.locator("#inb-pacing").check();
+    await page.locator("#inb-pacing-concurrency").fill("2");
+    await page.locator("#inb-pacing-rate").fill("0.5");
+    await page.locator("#inb-pacing-burst").fill("1");
+    await page.locator("#inb-pacing-delay-mean").fill("1200");
+    await page.locator("#inb-pacing-delay-stddev").fill("400");
+    await page.click("form button:has-text('Save')");
+    await page.waitForSelector(`tr:has-text('${id}')`, { timeout: 5_000 });
+
+    // The wire: every knob round-tripped, the fractional rate included.
+    // delay_max_ms rides as an explicit 0 — the Go struct has no omitempty on
+    // it, and 0 is the "default to mean + 4×stddev" sentinel the engine keeps.
+    const saved = (await api("inbounds")).find((i) => i.id === id);
+    assert.ok(saved !== undefined, "created paced inbound missing from engine");
+    assert.deepEqual(
+      saved.pacing,
+      { concurrency: 2, rate_per_second: 0.5, burst: 1, delay_mean_ms: 1200, delay_stddev_ms: 400, delay_max_ms: 0 },
+      "pacing spec did not round-trip",
+    );
+
+    // The pixels: the active spec badges the Routing column.
+    const row = page.locator(`tr:has-text('${id}')`).first();
+    await row.locator(".pill:has-text('paced')").waitFor({ timeout: 5_000 });
+  } finally {
+    if ((await page.locator("#inb-id").count()) > 0) {
+      await page.click("form button:has-text('Cancel')");
+      await page.click("form button:has-text('Discard changes?')");
+    }
+    if ((await page.locator(`tr:has-text('${id}')`).count()) > 0) {
+      await confirmDelete(`tr:has-text('${id}')`);
+    }
+    assert.ok(!(await api("inbounds")).some((i) => i.id === id), "pacing form fixture leaked");
+  }
+});
+
+await test("anti-scraping pacing: the last-hop delay shapes real traffic; negatives are 400", async () => {
+  // Two inbounds pinned to the SAME direct outbound, one with a constant
+  // Gaussian delay (stddev 0 → exactly mean ms before the last-hop dial), one
+  // unpaced. The app origin answers fast, so the only thing that can make the
+  // paced request slow is the gate's delay — proving pacing rides dispatch, not
+  // just the config. A negative knob is the engine's write-time 400.
+  const stamp = Date.now();
+  const ob = `e2e-pacing-${stamp}-direct`;
+  const paced = `e2e-pacing-${stamp}-paced`;
+  const fast = `e2e-pacing-${stamp}-fast`;
+  const bad = `e2e-pacing-${stamp}-bad`;
+  const pacedUrl = "http://127.0.0.1:18084";
+  const fastUrl = "http://127.0.0.1:18085";
+  const DELAY = 400;
+  try {
+    await apiPost("outbounds", { id: ob, protocol: "direct", config: {} });
+    await apiPost("inbounds", {
+      id: paced, protocol: "http", listen: "127.0.0.1:18084",
+      policy: { outbound_id: ob },
+      pacing: { delay_mean_ms: DELAY, delay_stddev_ms: 0 },
+    });
+    await apiPost("inbounds", {
+      id: fast, protocol: "http", listen: "127.0.0.1:18085",
+      policy: { outbound_id: ob },
+    });
+
+    const timed = async (proxyUrl) => {
+      const t0 = Date.now();
+      const got = await proxyGet(`${BASE}/`, 10_000, { proxyUrl });
+      return { ms: Date.now() - t0, status: got.status, error: got.error };
+    };
+    const pacedRun = await timed(pacedUrl);
+    const fastRun = await timed(fastUrl);
+    assert.equal(pacedRun.status, 200, `paced request: ${pacedRun.status} ${pacedRun.error}`);
+    assert.equal(fastRun.status, 200, `unpaced request: ${fastRun.status} ${fastRun.error}`);
+    // The constant delay is added before the dial: the paced request cannot
+    // finish faster than it, while the unpaced one over the same local target
+    // is quick. Margins keep scheduler jitter from flaking the comparison.
+    assert.ok(
+      pacedRun.ms >= DELAY - 50,
+      `paced request took ${pacedRun.ms}ms, under the ${DELAY}ms last-hop delay — pacing did not ride dispatch`,
+    );
+    assert.ok(
+      fastRun.ms < DELAY - 50,
+      `unpaced request took ${fastRun.ms}ms, as slow as the paced one — the delay is not the cause`,
+    );
+
+    // The engine's write-time validation: a negative knob is a 400, not a
+    // silent normalize-to-off. apiPost asserts success, so this rides raw.
+    const res = await page.request.post(`${BASE}/api/inbounds`, {
+      data: { id: bad, protocol: "http", listen: "127.0.0.1:18086", pacing: { concurrency: -1 } },
+    });
+    assert.equal(res.status(), 400, `negative concurrency answered ${res.status()}, not 400`);
+    assert.match(await res.text(), /pacing\.concurrency/, "400 body does not name the knob");
+    assert.ok(!(await api("inbounds")).some((i) => i.id === bad), "the rejected inbound was created anyway");
+  } finally {
+    await apiDeleteIfPresent(`inbounds/${paced}`);
+    await apiDeleteIfPresent(`inbounds/${fast}`);
+    await apiDeleteIfPresent(`inbounds/${bad}`);
+    await apiDeleteIfPresent(`outbounds/${ob}`);
+  }
+});
+
 await browser.close();
 if (failures > 0) {
   console.error(`\n${failures} e2e test(s) failed`);

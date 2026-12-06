@@ -150,6 +150,8 @@ export interface NumberFieldProps extends BaseProps {
   onChange: (v: number) => void;
   min?: number | undefined;
   max?: number | undefined;
+  /** input step; "any" allows fractions (e.g. a 0.5/s rate). Defaults to 1. */
+  step?: number | "any" | undefined;
   /** shown when the value is empty; the raw number stays 0-free */
   placeholder?: string | undefined;
   disabled?: boolean | undefined;
@@ -165,6 +167,7 @@ export function NumberField({
   onChange,
   min,
   max,
+  step,
   placeholder,
   disabled = false,
 }: NumberFieldProps) {
@@ -178,6 +181,7 @@ export function NumberField({
         placeholder={placeholder}
         min={min}
         max={max}
+        step={step}
         disabled={disabled}
         aria-invalid={error !== null && error !== undefined ? true : undefined}
         aria-describedby={describedBy(id, hint, error)}

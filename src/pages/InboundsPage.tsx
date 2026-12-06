@@ -12,7 +12,7 @@ import { FormCard } from "../components/FormCard";
 import { ConfirmButton } from "../components/ConfirmButton";
 import { Notice, useToast } from "../components/Notice";
 import { SearchInput, matches } from "../components/SearchInput";
-import { CheckField, SelectField, TextField, FieldGroup } from "../components/fields";
+import { CheckField, NumberField, SelectField, TextField, FieldGroup } from "../components/fields";
 import { KvEditor } from "../components/KvEditor";
 import { Goose, GooseApiError } from "@goose-network/goose-sdk";
 import type { Inbound, SessionAssignment, SessionSpec, StickyView } from "@goose-network/goose-sdk";
@@ -22,6 +22,7 @@ import { FILTERS, filterExample } from "./poolExamples";
 
 type User = components["schemas"]["config.User"];
 type Policy = components["schemas"]["config.InboundPolicy"];
+type PacingSpec = components["schemas"]["config.PacingSpec"];
 
 export function InboundsPage() {
   const { goose } = useSdk();
@@ -53,6 +54,7 @@ export function InboundsPage() {
         id: required(d.id, "An ID is required"),
         listen: hostPort(d.listen, "Use host:port, e.g. 127.0.0.1:8080"),
         session: sessionRouteError(d),
+        pacing: pacingError(d),
       }),
   });
 
@@ -104,6 +106,7 @@ export function InboundsPage() {
       className: "mono",
       render: (i) => {
         const sticky = sessionLabel(i.session);
+        const paced = pacingLabel(i.pacing);
         return (
           <>
             {routingLabel(i.policy)}
@@ -111,6 +114,12 @@ export function InboundsPage() {
               <>
                 {" "}
                 <span className="pill ok">{sticky}</span>
+              </>
+            )}
+            {paced !== null && (
+              <>
+                {" "}
+                <span className="pill">{paced}</span>
               </>
             )}
           </>
@@ -258,6 +267,44 @@ export function sessionRouteError(draft: Inbound): string | null {
   if (draft.policy?.pool_id) return null;
   if ((draft.users ?? []).some((u) => u.policy?.pool_id)) return null;
   return "Sticky sessions need a pool route: set the pool, or a per-user pool override.";
+}
+
+// pacingActive mirrors the engine's PacingSpec.Active(): any one of the four
+// shaping knobs being positive turns the gate on. A present-but-all-zero spec
+// is inert (burst alone sizes a bucket that does not exist), so it gets no
+// badge — the table must not claim pacing the engine will not apply.
+function pacingActive(p: PacingSpec): boolean {
+  return (
+    (p.concurrency ?? 0) > 0 ||
+    (p.rate_per_second ?? 0) > 0 ||
+    (p.delay_mean_ms ?? 0) > 0 ||
+    (p.delay_stddev_ms ?? 0) > 0
+  );
+}
+
+// pacingLabel badges an actively-paced inbound in the Routing column. Unlike
+// sticky (presence is the opt-in), pacing needs a positive knob: an empty or
+// all-zero spec saves fine but shapes nothing, so it stays unbadged.
+export function pacingLabel(pacing: PacingSpec | undefined): string | null {
+  if (pacing === undefined || !pacingActive(pacing)) return null;
+  return "paced";
+}
+
+// pacingError mirrors the engine's validateInboundPacing exactly: negative
+// knobs are 400s at write time (Normalize would silently turn them into
+// "off"), so the form catches them at the field. Over-cap values are NOT
+// rejected — the engine clamps them, and the form must not be stricter than
+// the API it saves to. Order matches the engine's switch so the first
+// offending knob is the one named.
+export function pacingError(draft: Inbound): string | null {
+  const p = draft.pacing;
+  if (p === undefined) return null;
+  if ((p.concurrency ?? 0) < 0) return "pacing.concurrency must not be negative";
+  if ((p.rate_per_second ?? 0) < 0) return "pacing.rate_per_second must not be negative";
+  if ((p.burst ?? 0) < 0) return "pacing.burst must not be negative";
+  if ((p.delay_mean_ms ?? 0) < 0 || (p.delay_stddev_ms ?? 0) < 0 || (p.delay_max_ms ?? 0) < 0)
+    return "pacing delay parameters must not be negative";
+  return null;
 }
 
 // The empty username names the no-auth scope of a userless inbound; the
@@ -480,6 +527,24 @@ function InboundForm({
   const setExclusive = (exclusive: boolean) =>
     set({ session: { ...(draft.session ?? {}), exclusive } });
 
+  // The pacing spec the draft had before the toggle last switched off, so
+  // unchecking and re-checking restores the knobs instead of resetting them
+  // (the stashedSession rule). Presence is the opt-in: an absent pacing must
+  // stay absent from the saved JSON, not ride along as null/undefined.
+  const stashedPacing = useRef<PacingSpec | undefined>(undefined);
+  const setPacing = (on: boolean) => {
+    const next = { ...draft };
+    if (on) {
+      next.pacing = { ...(stashedPacing.current ?? {}) };
+    } else {
+      stashedPacing.current = draft.pacing;
+      delete next.pacing;
+    }
+    setDraft(next);
+  };
+  const setPacingKnob = (patch: Partial<PacingSpec>) =>
+    set({ pacing: { ...(draft.pacing ?? {}), ...patch } });
+
   return (
     <>
       <div className="row">
@@ -557,6 +622,78 @@ function InboundForm({
             checked={draft.session.exclusive === true}
             onChange={setExclusive}
           />
+        </div>
+      )}
+
+      <CheckField
+        id="inb-pacing"
+        label="Anti-scraping pacing"
+        hint="Shape this inbound's traffic at the LAST hop — the exit proxy's dial to the target — so the site sees a slow, jittery, human-like pattern instead of a scraper's burst. Each exit proxy gets its own budget (per account with sticky sessions). The engine's own probes ride unpaced."
+        error={fieldErrors.pacing}
+        checked={draft.pacing !== undefined}
+        onChange={setPacing}
+      />
+      {draft.pacing !== undefined && (
+        <div style={{ marginLeft: 24 }}>
+          <div className="row">
+            <NumberField
+              id="inb-pacing-concurrency"
+              label="Concurrency"
+              min={0}
+              placeholder="unlimited"
+              hint="Simultaneous in-flight requests through one exit proxy. 0 = unlimited."
+              value={draft.pacing.concurrency ?? 0}
+              onChange={(concurrency) => setPacingKnob({ concurrency })}
+            />
+            <NumberField
+              id="inb-pacing-rate"
+              label="Rate / second"
+              min={0}
+              step="any"
+              placeholder="unlimited"
+              hint="Requests per second through one exit proxy. Fractions allowed (0.5 = one every 2s). 0 = unlimited."
+              value={draft.pacing.rate_per_second ?? 0}
+              onChange={(rate_per_second) => setPacingKnob({ rate_per_second })}
+            />
+            <NumberField
+              id="inb-pacing-burst"
+              label="Burst"
+              min={0}
+              placeholder="1"
+              hint="Token-bucket burst size. 0 defaults to 1 (smooth spacing) when a rate is set."
+              value={draft.pacing.burst ?? 0}
+              onChange={(burst) => setPacingKnob({ burst })}
+            />
+          </div>
+          <div className="row">
+            <NumberField
+              id="inb-pacing-delay-mean"
+              label="Delay mean (ms)"
+              min={0}
+              placeholder="0"
+              hint="Mean of the Gaussian delay added before each last-hop dial."
+              value={draft.pacing.delay_mean_ms ?? 0}
+              onChange={(delay_mean_ms) => setPacingKnob({ delay_mean_ms })}
+            />
+            <NumberField
+              id="inb-pacing-delay-stddev"
+              label="Delay stddev (ms)"
+              min={0}
+              placeholder="0"
+              hint="Standard deviation of the delay. 0 makes it a constant mean."
+              value={draft.pacing.delay_stddev_ms ?? 0}
+              onChange={(delay_stddev_ms) => setPacingKnob({ delay_stddev_ms })}
+            />
+            <NumberField
+              id="inb-pacing-delay-max"
+              label="Delay max (ms)"
+              min={0}
+              placeholder="mean + 4×stddev"
+              hint="Caps a sampled delay. 0 defaults to mean + 4×stddev."
+              value={draft.pacing.delay_max_ms ?? 0}
+              onChange={(delay_max_ms) => setPacingKnob({ delay_max_ms })}
+            />
+          </div>
         </div>
       )}
 
@@ -646,9 +783,10 @@ function InboundForm({
   );
 }
 
-// normalize materializes the containers the form edits. The session spec
-// rides the spread untouched: absent stays absent (presence is the opt-in)
-// and exclusive round-trips. Exported for the page tests (normalizePool rule).
+// normalize materializes the containers the form edits. The session and
+// pacing specs ride the spread untouched: absent stays absent (presence is
+// the opt-in) and their knobs round-trip. Exported for the page tests
+// (normalizePool rule).
 export function normalize(inb: Inbound): Inbound {
   return {
     ...inb,
